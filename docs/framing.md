@@ -126,6 +126,39 @@ the six most frequent sizes — including the 1395 server mode that is 26% of re
 payload rounds up more than ~1.6x. Weighted by real frequency, expected overhead is **1.086x client and
 1.057x server**, with 49% and 66% of real records already landing exactly on a bucket.
 
+### The record after a max run
+
+A write larger than one max-size record ends in a remainder, and its length is visible as part of the burst.
+This is common: lantern-box's mux sends each data frame as one write, a 12-byte header and a 32 KiB body,
+which shapes as two max-size records and a 12-byte remainder.
+
+Real servers end their max runs in short records too. In the capture, 488 of the 654 records that follow a
+server's max-size record in the same burst are 100 bytes or less, and 453 of those are **26** (315, the empty
+END_STREAM DATA frame) or **53** (138). A video CDN streams `M4 53 M4 53 M4 53 …`: four 16 KiB DATA frames
+carry 36 bytes of h2 frame headers past the max records, a 53-byte tail on every run. So a short tail after a
+run is what bulk traffic looks like, and removing it would invent a segmentation no server uses.
+
+What it must not be is a length no server uses there. Padded like any other short record, a 12-byte remainder
+lands on 34, which never follows a max-size record in the capture. The server shaper is therefore a
+`TailShaper`: `flush` asks it to shape the record after a max-size one with `NextAfterMax`, which pads a
+remainder that fits to 26 or 53 (`serverTailModes`) and shapes anything larger as usual. The Conn remembers
+whether its last record was max-size, so this also covers a short write that follows a bulk one: a server
+copying in 32 KiB chunks, or yamux's window update after a data frame.
+
+That memory has no timer, deliberately. In the capture, all 488 short records that follow a max-size one do so
+within 828 µs, and the 47 records that follow one more than 1 ms later are all over 100 bytes: a short record
+arriving late after a max run is off-profile *whatever its length*, and twiddle cannot change when its
+peer's application writes. What it can choose is the length, and a tail length keeps the sequence of lengths
+on-profile. The same holds when the peer has sent records in between: the record after the max run is still the next one
+in the server's direction, and still off-profile if it is short. A time window would also be measured in the wrong place: twiddle sees when its socket write
+returns, not when the bytes leave, so behind a full send buffer a write "after the window" still goes out
+directly behind the max-size record. Only remainders that would
+have padded to 34 move, to 53, so the cost is at most 19 bytes per write that ends this way, about 0.06% of a
+32 KiB frame.
+
+Real clients sent 7 max-size records in the whole capture and none was followed by a short one, so there is
+no client tail distribution to fit, and the client shaper shapes tails like any other record.
+
 ### Coalescing adds no delay, deliberately
 
 Writes queue and drain through the shaper; a caller whose bytes arrive while another goroutine is mid-flush

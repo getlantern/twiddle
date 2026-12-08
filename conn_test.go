@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"testing"
 )
 
@@ -178,11 +179,9 @@ func TestOneWriteSealsItsRecordsIntoOneSocketWrite(t *testing.T) {
 		t.Fatalf("one Write took %d socket writes, want 1", n)
 	}
 
-	sh := BrowsingShaper(true)
 	wire := gate.wire()
-	for left := len(payload); left > 0; {
-		take, padTo := sh.Next(left)
-		left -= take
+	_, pads := shapeWrite(t, BrowsingShaper(true), len(payload))
+	for _, padTo := range pads {
 		if len(wire) < recordHeaderLen {
 			t.Fatal("wire ended before the shaper's records did")
 		}
@@ -193,6 +192,116 @@ func TestOneWriteSealsItsRecordsIntoOneSocketWrite(t *testing.T) {
 	}
 	if len(wire) != 0 {
 		t.Fatalf("%d bytes after the shaped records", len(wire))
+	}
+}
+
+// recordLengths returns the length field of each record on wire, failing on a
+// record cut short or bytes left after the last one.
+func recordLengths(t testing.TB, wire []byte) []int {
+	t.Helper()
+	var lens []int
+	for len(wire) > 0 {
+		if len(wire) < recordHeaderLen {
+			t.Fatalf("%d stray bytes after the last record", len(wire))
+		}
+		n := int(binary.BigEndian.Uint16(wire[3:5]))
+		if len(wire) < recordHeaderLen+n {
+			t.Fatalf("a %d-byte record is cut short at %d bytes", n, len(wire)-recordHeaderLen)
+		}
+		lens = append(lens, n)
+		wire = wire[recordHeaderLen+n:]
+	}
+	return lens
+}
+
+// TestABulkFrameEndsInARealServerTail writes what yamux sends for a 32 KiB
+// body, its 12-byte header and the body in one Write, and other runs, and
+// reads the record lengths off the wire. A real server's run of max-size
+// records ends in a 26- or 53-byte record; a short remainder must land on one
+// of those, not on 34, whether it shares the run's Write or follows it.
+func TestABulkFrameEndsInARealServerTail(t *testing.T) {
+	for _, tc := range []struct {
+		writes []int
+		want   []int
+	}{
+		{[]int{32<<10 + 12}, []int{16401, 16401, 53}},
+		{[]int{16<<10 + 12}, []int{16401, 53}},
+		{[]int{16<<10 + 9}, []int{16401, 26}},
+		{[]int{16<<10 + 4000}, []int{16401, 4246}},
+		// A short Write after a bulk one ends the same run: a 32 KiB copy
+		// buffer, or yamux's window update after a data frame.
+		{[]int{32 << 10, 12}, []int{16401, 16401, 53}},
+		// Only the record right after a max-size one is a tail.
+		{[]int{32 << 10, 12, 12}, []int{16401, 16401, 53, 34}},
+	} {
+		gate := newGateConn()
+		close(gate.release)
+		w, err := NewConn(gate, testSession(t), false, BrowsingShaper(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range tc.writes {
+			if _, err := w.Write(make([]byte, n)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := recordLengths(t, gate.wire()); !slices.Equal(got, tc.want) {
+			t.Errorf("writes %v went out as records %v, want %v", tc.writes, got, tc.want)
+		}
+	}
+}
+
+// padToMax takes less than a full record but pads it to max size, as a custom
+// shaper may.
+type padToMax struct{ TailShaper }
+
+func (p padToMax) Next(available int) (int, int) {
+	if available > 16000 {
+		return 16000, maxInner
+	}
+	return p.TailShaper.Next(available)
+}
+
+// TestAPaddedMaxRecordStartsARun: whether a record is max-size is decided by
+// its length on the wire, not by how much payload it carries.
+func TestAPaddedMaxRecordStartsARun(t *testing.T) {
+	gate := newGateConn()
+	close(gate.release)
+	sh := padToMax{BrowsingShaper(true).(TailShaper)}
+	w, err := NewConn(gate, testSession(t), false, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(make([]byte, 16000+12)); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := recordLengths(t, gate.wire()), []int{16401, 53}; !slices.Equal(got, want) {
+		t.Fatalf("records %v, want %v", got, want)
+	}
+}
+
+// TestARecordSentOutsideFlushEndsTheRun: after a max-size record, a record
+// written directly (a handshake stand-in, close_notify) is what follows it on
+// the wire, so the next Write is no longer its tail.
+func TestARecordSentOutsideFlushEndsTheRun(t *testing.T) {
+	gate := newGateConn()
+	close(gate.release)
+	w, err := NewConn(gate, testSession(t), false, BrowsingShaper(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(make([]byte, 32<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.writeRecord(contentAppData, make([]byte, 100), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(make([]byte, 12)); err != nil {
+		t.Fatal(err)
+	}
+	got := recordLengths(t, gate.wire())
+	if want := []int{16401, 16401, 117, 34}; !slices.Equal(got, want) {
+		t.Fatalf("records %v, want %v", got, want)
 	}
 }
 
