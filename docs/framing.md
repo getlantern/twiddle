@@ -137,6 +137,29 @@ flow-physics classifiers key on, and the human timing already present in the str
 any we could synthesise. The cost is buffered-writer semantics: an error caused by bytes merged into another
 caller's flush surfaces on a later `Write`.
 
+### One flush, one socket write
+
+A flush seals every record it produces into one buffer and hands that buffer to the socket in a single
+write, up to 64 KB at a time. The [traffic-analysis](traffic-analysis.md) rule asks whether batching like
+this regularises timing that was human-driven. It does not, because nothing waits:
+
+- **What is batched is only what was already back to back.** A flush's records come from bytes already
+  queued when it started. They used to go out as consecutive writes microseconds apart, inside one call;
+  now they go out as one write. No record is held for a later one, there is no timer, and a record never
+  leaves later than it would have.
+- **Human timing lives between flushes, and that is untouched.** The gaps a classifier can learn from are
+  between bursts: when the user clicks, when a response arrives. Each burst still starts when its bytes
+  do. Real servers send records within a burst back to back anyway: 72% of measured server records arrive
+  in the same millisecond as the previous one, with a median gap of 0 µs.
+- **Record lengths are unchanged.** The shaper still decides every record's size, and the test
+  `TestOneWriteSealsItsRecordsIntoOneSocketWrite` checks that the batch holds exactly the shaped records.
+
+What does change is TCP segmentation inside a burst. With `TCP_NODELAY`, which Go sets by default, a write
+per record could end each record with a short segment. One write lets the kernel fill segments to the MSS
+and leaves one short segment per burst. That is closer to a server that buffers its response, but **it has
+not been measured against the covers' data-phase segmentation.** The live cover-replay job covers the
+opening, not this.
+
 ## Open
 
 - Measure steady-state record-size and timing distributions from real browsing.
