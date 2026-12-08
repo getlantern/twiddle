@@ -56,6 +56,11 @@ const (
 	// the wire back to back anyway, so batching them changes no record length
 	// and no timing -- it only stops paying a syscall per record.
 	writeBatch = 64 << 10
+	// tailWindow is how soon after a max-size record a later Write's first
+	// record still counts as the tail of that run. In the capture, all 488
+	// short records that follow a server's max-size record do so within 828
+	// us (486 within 100 us), and none comes later.
+	tailWindow = time.Millisecond
 	// readBuffer is sized for the small records that dominate the
 	// client-to-server direction (median 87 B), so a burst of them costs one
 	// read syscall rather than two per record. A record larger than the
@@ -213,10 +218,13 @@ type Conn struct {
 	// records must reach the wire in that order, because the peer decrypts
 	// against its own monotonic counter.
 	wireMu sync.Mutex
-	// afterMax records whether the last application_data record sent was
-	// max-size, so the next one is shaped as the tail of that run even when it
+	// lastMax is when flush last sent a max-size record as the final record
+	// of a Write, or zero if the last record sent was not max-size. A record
+	// within tailWindow of it is shaped as the tail of that run, even when it
 	// comes from a later Write. Guarded by wireMu.
-	afterMax bool
+	lastMax time.Time
+	// now is time.Now, replaceable in tests.
+	now func() time.Time
 
 	// closeOnce guards the close_notify alert: Close may be called more than
 	// once, and a second alert would itself be the anomaly.
@@ -267,7 +275,7 @@ func NewConn(raw net.Conn, s *Session, isClient bool, sh Shaper) (*Conn, error) 
 	}
 	return &Conn{
 		raw: raw, r: bufio.NewReaderSize(raw, readBuffer), send: sa, sendIV: sendKeys.IV,
-		recv: ra, recvIV: recvKeys.IV, shaper: sh,
+		recv: ra, recvIV: recvKeys.IV, shaper: sh, now: time.Now,
 	}, nil
 }
 
@@ -344,20 +352,25 @@ func (c *Conn) flush(data []byte) error {
 	bp := sealPool.Get().(*[]byte)
 	out := (*bp)[:0]
 	defer func() { *bp = out[:0]; sealPool.Put(bp) }()
+	afterMax := !c.lastMax.IsZero() && c.now().Sub(c.lastMax) < tailWindow
 	for len(data) > 0 {
-		take, padTo := nextRecord(c.shaper, len(data), c.afterMax)
+		take, padTo := nextRecord(c.shaper, len(data), afterMax)
 		if take <= 0 || take > len(data) {
 			take = len(data)
 		}
 		out = c.appendRecord(out, contentAppData, data[:take], padTo)
 		data = data[take:]
-		c.afterMax = take == maxPlaintext
+		afterMax = take == maxPlaintext
 		if len(out) >= writeBatch || len(data) == 0 {
 			if _, err := c.raw.Write(out); err != nil {
 				return err
 			}
 			out = out[:0]
 		}
+	}
+	c.lastMax = time.Time{}
+	if afterMax {
+		c.lastMax = c.now()
 	}
 	return nil
 }
@@ -390,6 +403,7 @@ func (c *Conn) appendRecord(out []byte, typ byte, payload []byte, padTo int) []b
 func (c *Conn) writeRecord(typ byte, payload []byte, padTo int) error {
 	c.wireMu.Lock()
 	defer c.wireMu.Unlock()
+	c.lastMax = time.Time{}
 	bp := sealPool.Get().(*[]byte)
 	out := c.appendRecord((*bp)[:0], typ, payload, padTo)
 	_, err := c.raw.Write(out)

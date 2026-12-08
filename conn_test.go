@@ -9,6 +9,7 @@ import (
 	"net"
 	"slices"
 	"testing"
+	"time"
 )
 
 // testTranscript is a fixed stand-in for the opening, for tests that only need
@@ -199,7 +200,8 @@ func TestOneWriteSealsItsRecordsIntoOneSocketWrite(t *testing.T) {
 // body, its 12-byte header and the body in one Write, and other runs, and
 // reads the record lengths off the wire. A real server's run of max-size
 // records ends in a 26- or 53-byte record; a short remainder must land on one
-// of those, not on 34, whether it shares the run's Write or follows it.
+// of those, not on 34, whether it shares the run's Write or follows it in the
+// same burst.
 func TestABulkFrameEndsInARealServerTail(t *testing.T) {
 	for _, tc := range []struct {
 		writes []int
@@ -214,6 +216,9 @@ func TestABulkFrameEndsInARealServerTail(t *testing.T) {
 		{[]int{32 << 10, 12}, []int{16401, 16401, 53}},
 		// Only the record right after a max-size one is a tail.
 		{[]int{32 << 10, 12, 12}, []int{16401, 16401, 53, 34}},
+		// A short Write after a pause opens a new burst, so it is no tail:
+		// in the capture none follows a max-size record that late.
+		{[]int{32 << 10, -1, 12}, []int{16401, 16401, 34}},
 	} {
 		gate := newGateConn()
 		close(gate.release)
@@ -221,7 +226,13 @@ func TestABulkFrameEndsInARealServerTail(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		clock := time.Unix(0, 0)
+		w.now = func() time.Time { return clock }
 		for _, n := range tc.writes {
+			if n < 0 { // a pause just past tailWindow
+				clock = clock.Add(tailWindow)
+				continue
+			}
 			if _, err := w.Write(make([]byte, n)); err != nil {
 				t.Fatal(err)
 			}
