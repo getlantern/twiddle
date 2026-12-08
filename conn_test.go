@@ -195,3 +195,38 @@ func TestOneWriteSealsItsRecordsIntoOneSocketWrite(t *testing.T) {
 		t.Fatalf("%d bytes after the shaped records", len(wire))
 	}
 }
+
+// A Write larger than writeBatch goes out in several socket writes from one
+// reused buffer. The sequence must run on across them, or the peer fails to
+// decrypt the first record of the second batch.
+func TestAWriteSpanningSeveralBatchesArrivesIntact(t *testing.T) {
+	sess := testSession(t)
+	gate := newGateConn()
+	close(gate.release)
+	w, err := NewConn(gate, sess, false, BrowsingShaper(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 3*writeBatch+12345)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if n := gate.count(); n < 4 {
+		t.Fatalf("a %d-byte Write took %d socket writes; it should span at least 4 batches", len(payload), n)
+	}
+
+	peer, err := NewConn(&replayConn{r: bytes.NewReader(gate.wire())}, sess, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(peer)
+	if err != nil {
+		t.Fatalf("peer could not decrypt across batches: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("peer read %d bytes, want %d intact", len(got), len(payload))
+	}
+}
