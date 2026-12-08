@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func pool(t *testing.T) [][]byte {
+func pool(t testing.TB) [][]byte {
 	t.Helper()
 	var out [][]byte
 	for _, rec := range realHellos(t) {
@@ -19,7 +19,7 @@ func pool(t *testing.T) [][]byte {
 	return out
 }
 
-func mustCover(t *testing.T, host string) CoverProfile {
+func mustCover(t testing.TB, host string) CoverProfile {
 	t.Helper()
 	p, err := CoverFor(host)
 	if err != nil {

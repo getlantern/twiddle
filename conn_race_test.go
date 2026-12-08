@@ -66,7 +66,7 @@ type replayConn struct {
 func (c *replayConn) Read(b []byte) (int, error) { return c.r.Read(b) }
 func (c *replayConn) Close() error               { return nil }
 
-func testSession(t *testing.T) *Session {
+func testSession(t testing.TB) *Session {
 	t.Helper()
 	s, err := DeriveSession(make([]byte, 32), make([]byte, 32), TLS_AES_128_GCM_SHA256, testTranscript())
 	if err != nil {

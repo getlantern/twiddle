@@ -16,6 +16,14 @@ const DefaultTicketMaxAge = 24 * time.Hour
 // backstop, not the mechanism: see ReplayCache.
 const defaultReplayMax = 65536
 
+// replaySweepInterval bounds how often Consume walks every tracked client to
+// forget the stale ones. The walk is O(clients) under the gate's lock, and
+// running it on every opening made a busy egress's handshakes serialise behind
+// it: at 60k tracked clients it cost ~0.5ms per connection. Correctness does
+// not depend on the sweep -- Consume judges the one client it touches by the
+// same horizon -- so the sweep only bounds memory, and once a minute does that.
+const replaySweepInterval = time.Minute
+
 // ReplayCache is the single-use gate on tickets. Without it a twiddle ticket is
 // a replayable identification token: VerifyTicketAuth is stateless, so a
 // captured hello authenticates twice, and a censor who replays one to both the
@@ -45,6 +53,7 @@ type ReplayCache struct {
 	horizon time.Duration
 	max     int
 	clients map[uint64]*clientSeen
+	swept   time.Time
 }
 
 // clientSeen is one client's freshness record.
@@ -107,9 +116,17 @@ func (c *ReplayCache) Consume(clientID uint64, issued time.Time, ticket []byte) 
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.evictLocked(now)
+	if now.Sub(c.swept) >= replaySweepInterval {
+		c.evictLocked(now)
+	}
 
+	// A record past the horizon is treated exactly as if the sweep had already
+	// removed it, so deferring the sweep cannot change any decision.
 	seen, ok := c.clients[clientID]
+	if ok && now.Sub(seen.newest) >= c.horizon {
+		delete(c.clients, clientID)
+		ok = false
+	}
 	if !ok {
 		c.admitLocked(clientID, issued, key, now)
 		return true
@@ -136,6 +153,10 @@ func (c *ReplayCache) Consume(clientID uint64, issued time.Time, ticket []byte) 
 
 func (c *ReplayCache) admitLocked(clientID uint64, issued time.Time, key string, now time.Time) {
 	if len(c.clients) >= c.max {
+		// Stale records go before any live one is sacrificed.
+		c.evictLocked(now)
+	}
+	if len(c.clients) >= c.max {
 		c.dropOldestLocked()
 	}
 	c.clients[clientID] = &clientSeen{
@@ -148,6 +169,7 @@ func (c *ReplayCache) admitLocked(clientID uint64, issued time.Time, key string,
 // evictLocked forgets clients whose newest ticket has aged past the horizon.
 // Safe by construction: such a ticket no longer passes MaxAge.
 func (c *ReplayCache) evictLocked(now time.Time) {
+	c.swept = now
 	for id, seen := range c.clients {
 		if now.Sub(seen.newest) >= c.horizon {
 			delete(c.clients, id)
@@ -175,7 +197,8 @@ func (c *ReplayCache) dropOldestLocked() {
 	}
 }
 
-// TrackedClients reports how many clients the gate is holding. Diagnostic: a
+// TrackedClients reports how many clients the gate is holding inside the
+// horizon, sweeping stale ones first. Diagnostic: a
 // count pinned at max means dropOldestLocked is running and the backstop needs
 // raising.
 func (c *ReplayCache) TrackedClients() int {
@@ -184,5 +207,6 @@ func (c *ReplayCache) TrackedClients() int {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.evictLocked(time.Now())
 	return len(c.clients)
 }
