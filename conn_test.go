@@ -214,9 +214,10 @@ func TestAWriteSpanningSeveralBatchesArrivesIntact(t *testing.T) {
 	if _, err := w.Write(payload); err != nil {
 		t.Fatal(err)
 	}
-	// flush writes once a batch reaches writeBatch. So every write but the last
-	// is at least that long, and each was still short of it before its final
-	// record went in. That holds whatever sizes the shaper picks.
+	// flush appends whole records and writes once a batch reaches writeBatch.
+	// So each write holds whole records, every write but the last is at least
+	// writeBatch long, and each was still short of it before its final record
+	// went in. That holds whatever sizes the shaper picks.
 	gate.mu.Lock()
 	batches := append([][]byte(nil), gate.records...)
 	gate.mu.Unlock()
@@ -227,7 +228,7 @@ func TestAWriteSpanningSeveralBatchesArrivesIntact(t *testing.T) {
 		lastRecord, p := 0, 0
 		for p < len(b) {
 			if p+recordHeaderLen > len(b) {
-				t.Fatalf("write %d ends mid-header", i+1)
+				t.Fatalf("write %d of %d ends mid-header", i+1, len(batches))
 			}
 			lastRecord = recordHeaderLen + int(binary.BigEndian.Uint16(b[p+3:p+5]))
 			p += lastRecord
