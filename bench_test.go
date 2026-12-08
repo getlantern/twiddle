@@ -69,44 +69,13 @@ func BenchmarkReplayConsume(b *testing.B) {
 	}
 }
 
-// benchPair is a connected record-layer pair over loopback TCP, so the numbers
-// include the syscalls a deployed egress pays.
-func benchPair(b *testing.B, serverShaper, clientShaper Shaper) (server, client *Conn) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer ln.Close()
-	accepted := make(chan net.Conn, 1)
-	go func() {
-		c, _ := ln.Accept()
-		accepted <- c
-	}()
-	raw, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		b.Fatal(err)
-	}
-	sraw := <-accepted
-	s := testSession(b)
-	server, err = NewConn(sraw, s, false, serverShaper)
-	if err != nil {
-		b.Fatal(err)
-	}
-	client, err = NewConn(raw, s, true, clientShaper)
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { server.raw.Close(); client.raw.Close() })
-	return server, client
-}
-
 // BenchmarkConnDownload is the egress's dominant cost: server-to-client bulk,
 // shaped as the egress ships it. The write size is what an io.Copy from the
 // upstream socket hands in.
 func BenchmarkConnDownload(b *testing.B) {
 	for _, size := range []int{1400, 32 << 10} {
 		b.Run(fmt.Sprintf("write=%d", size), func(b *testing.B) {
-			server, client := benchPair(b, BrowsingShaper(true), BrowsingShaper(false))
+			server, client := connPair(b, BrowsingShaper(true), BrowsingShaper(false))
 			buf := make([]byte, size)
 			b.SetBytes(int64(size))
 			b.ReportAllocs()
@@ -126,7 +95,7 @@ func BenchmarkConnDownload(b *testing.B) {
 func BenchmarkConnUpload(b *testing.B) {
 	for _, size := range []int{87, 1400} {
 		b.Run(fmt.Sprintf("write=%d", size), func(b *testing.B) {
-			server, client := benchPair(b, BrowsingShaper(true), BrowsingShaper(false))
+			server, client := connPair(b, BrowsingShaper(true), BrowsingShaper(false))
 			buf := make([]byte, size)
 			b.SetBytes(int64(size))
 			b.ReportAllocs()

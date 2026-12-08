@@ -200,12 +200,13 @@ type Conn struct {
 	// as one step.
 	//
 	// It cannot be folded into wmu. Write deliberately RELEASES wmu around each
-	// writeRecord so a slow socket does not block other writers, and guards
+	// flush so a slow socket does not block other writers, and guards
 	// re-entry with the flushing flag -- but that flag only excludes Write from
 	// Write. Close takes the freed wmu and reaches writeRecord through
 	// writeSized, so a close_notify could seal concurrently with a data flush.
 	//
-	// Both halves of writeRecord need the same lock, and for different reasons.
+	// Both halves of emission -- appendRecord's seal and the socket write --
+	// need the same lock, and for different reasons.
 	// The sequence number IS the AEAD nonce, so two sealers taking the same
 	// sendSeq is nonce reuse under one key -- for AES-GCM that is authentication
 	// key recovery, not a decrypt failure. And even with distinct numbers the

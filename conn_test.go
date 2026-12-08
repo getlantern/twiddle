@@ -2,6 +2,11 @@ package twiddle
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
 	"testing"
 )
 
@@ -78,5 +83,115 @@ func TestTranscriptRejectsMissingRecordPayloads(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// connPair is a connected record-layer pair over loopback TCP, so tests and
+// benchmarks exercise the syscalls a deployed egress pays.
+func connPair(t testing.TB, serverShaper, clientShaper Shaper) (server, client *Conn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, _ := ln.Accept()
+		accepted <- c
+	}()
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sraw := <-accepted
+	if sraw == nil {
+		t.Fatal("accept failed")
+	}
+	s := testSession(t)
+	if server, err = NewConn(sraw, s, false, serverShaper); err != nil {
+		t.Fatal(err)
+	}
+	if client, err = NewConn(raw, s, true, clientShaper); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.raw.Close(); client.raw.Close() })
+	return server, client
+}
+
+// Read has two paths: a record that fits the caller's buffer is decrypted in
+// it, and one that does not is decrypted in a pooled buffer and handed out
+// across calls. Both must deliver the stream intact, at every buffer size
+// either side of a record.
+func TestReadDeliversTheStreamAtEveryBufferSize(t *testing.T) {
+	payload := make([]byte, 200_000)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{1, 7, 100, 4096, 16 << 10, maxCiphertext, 64 << 10} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			server, client := connPair(t, BrowsingShaper(true), BrowsingShaper(false))
+			go func() {
+				for p := payload; len(p) > 0; {
+					n := min(len(p), 3001)
+					if _, err := server.Write(p[:n]); err != nil {
+						return
+					}
+					p = p[n:]
+				}
+				server.Close()
+			}()
+			got := make([]byte, 0, len(payload))
+			buf := make([]byte, size)
+			for {
+				n, err := client.Read(buf)
+				got = append(got, buf[:n]...)
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("read %d bytes, want %d intact", len(got), len(payload))
+			}
+		})
+	}
+}
+
+// The records one Write produces reach the socket in one write, which is the
+// syscall saving, and each still has the length the shaper chose for it.
+func TestOneWriteSealsItsRecordsIntoOneSocketWrite(t *testing.T) {
+	sess := testSession(t)
+	gate := newGateConn()
+	close(gate.release)
+	w, err := NewConn(gate, sess, false, BrowsingShaper(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 40_000)
+	if _, err := w.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if n := gate.count(); n != 1 {
+		t.Fatalf("one Write took %d socket writes, want 1", n)
+	}
+
+	sh := BrowsingShaper(true)
+	wire := gate.wire()
+	for left := len(payload); left > 0; {
+		take, padTo := sh.Next(left)
+		left -= take
+		if len(wire) < recordHeaderLen {
+			t.Fatal("wire ended before the shaper's records did")
+		}
+		if got, want := int(binary.BigEndian.Uint16(wire[3:5])), padTo+recordOverhead; got != want {
+			t.Fatalf("record length %d, want the shaped %d", got, want)
+		}
+		wire = wire[recordHeaderLen+padTo+recordOverhead:]
+	}
+	if len(wire) != 0 {
+		t.Fatalf("%d bytes after the shaped records", len(wire))
 	}
 }

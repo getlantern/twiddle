@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// gateConn records every record handed to the socket and holds the FIRST one
+// gateConn records every write handed to the socket and holds the FIRST one
 // until the test releases it. Blocking there is what forces the overlap between
 // a data flush and close_notify, rather than leaving it to chance.
 type gateConn struct {
@@ -77,7 +77,7 @@ func testSession(t testing.TB) *Session {
 
 // A close_notify concurrent with a data flush must not overtake it on the wire.
 //
-// Write releases wmu around writeRecord so a slow socket cannot block other
+// Write releases wmu around each flush so a slow socket cannot block other
 // writers; Close reaches writeRecord through writeSized, which takes that freed
 // wmu. Before wireMu the two ran concurrently, and because the sequence number
 // is the AEAD nonce the peer could not decrypt what came out: it counts

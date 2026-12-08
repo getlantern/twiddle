@@ -170,7 +170,7 @@ func TestReplayForgetsPastTheHorizon(t *testing.T) {
 	if !c.Consume(9, old, cred.Ticket) {
 		t.Fatal("first presentation rejected")
 	}
-	// Any later Consume runs eviction first, and this client's newest ticket is
+	// TrackedClients sweeps before counting, and this client's newest ticket is
 	// already beyond the horizon.
 	other := mintAt(t, k, 10, time.Now())
 	c.Consume(10, time.Now(), other.Ticket)
@@ -257,5 +257,24 @@ func TestIssueFullForMatchesTheTicketItCompanions(t *testing.T) {
 	}
 	if !issued.Equal(wantIssued) {
 		t.Errorf("companion issued %v, want %v -- the replay gate would refuse whichever is used second", issued, wantIssued)
+	}
+}
+
+// The sweep runs at most once a minute, so Consume must judge the record it
+// touches by the horizon itself. A record past the horizon counts as absent,
+// exactly as if the sweep had already removed it.
+func TestReplayJudgesAStaleRecordWithoutWaitingForTheSweep(t *testing.T) {
+	c := NewReplayCache(0, time.Hour)
+	now := time.Now()
+	c.Consume(10, now, []byte("sweeps now, so the next ones do not"))
+
+	old := now.Add(-2 * time.Hour)
+	if !c.Consume(9, old, []byte("a")) {
+		t.Fatal("first presentation rejected")
+	}
+	// Older than client 9's recorded newest. Trusting that stale record would
+	// refuse it; the eager sweep this replaces would have forgotten the record.
+	if !c.Consume(9, old.Add(-time.Second), []byte("b")) {
+		t.Fatal("a record past the horizon still decided the outcome")
 	}
 }
