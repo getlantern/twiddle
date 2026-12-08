@@ -10,7 +10,7 @@ import (
 )
 
 // realHellos loads every ClientHello captured from a real Chrome in harvest/testdata.
-func realHellos(t *testing.T) map[string][]byte {
+func realHellos(t testing.TB) map[string][]byte {
 	t.Helper()
 	out := map[string][]byte{}
 	paths, _ := filepath.Glob("harvest/testdata/*.hex")

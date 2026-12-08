@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func ticketKey(t *testing.T) *TicketKey {
+func ticketKey(t testing.TB) *TicketKey {
 	t.Helper()
 	k, err := NewTicketKey()
 	if err != nil {

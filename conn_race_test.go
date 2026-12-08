@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// gateConn records every record handed to the socket and holds the FIRST one
+// gateConn records every write handed to the socket and holds the FIRST one
 // until the test releases it. Blocking there is what forces the overlap between
 // a data flush and close_notify, rather than leaving it to chance.
 type gateConn struct {
@@ -66,7 +66,7 @@ type replayConn struct {
 func (c *replayConn) Read(b []byte) (int, error) { return c.r.Read(b) }
 func (c *replayConn) Close() error               { return nil }
 
-func testSession(t *testing.T) *Session {
+func testSession(t testing.TB) *Session {
 	t.Helper()
 	s, err := DeriveSession(make([]byte, 32), make([]byte, 32), TLS_AES_128_GCM_SHA256, testTranscript())
 	if err != nil {
@@ -77,7 +77,7 @@ func testSession(t *testing.T) *Session {
 
 // A close_notify concurrent with a data flush must not overtake it on the wire.
 //
-// Write releases wmu around writeRecord so a slow socket cannot block other
+// Write releases wmu around each flush so a slow socket cannot block other
 // writers; Close reaches writeRecord through writeSized, which takes that freed
 // wmu. Before wireMu the two ran concurrently, and because the sequence number
 // is the AEAD nonce the peer could not decrypt what came out: it counts
@@ -207,4 +207,33 @@ func TestConcurrentWritesAndCloseAreRaceFree(t *testing.T) {
 		_ = w.Close()
 	}()
 	wg.Wait()
+}
+
+// A Write queued behind another's flush is copied into wbuf, and that buffer
+// must survive the flush so the next overlap reuses it instead of allocating.
+func TestQueuedWriteBufferIsKeptForReuse(t *testing.T) {
+	gate := newGateConn()
+	w, err := NewConn(gate, testSession(t), true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := w.Write([]byte("first, parked in the socket"))
+		wrote <- err
+	}()
+	<-gate.entered
+	queued := make([]byte, 1000)
+	if _, err := w.Write(queued); err != nil {
+		t.Fatal(err)
+	}
+	close(gate.release)
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
+	}
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	if cap(w.wbuf) < len(queued) {
+		t.Fatalf("wbuf kept capacity %d after the flush, want at least %d", cap(w.wbuf), len(queued))
+	}
 }

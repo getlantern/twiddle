@@ -352,7 +352,7 @@ func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 			return nil, err
 		}
 	}
-	if _, err := readRecord(raw); err != nil { // client ChangeCipherSpec
+	if _, err := conn.readPlainRecord(); err != nil { // client ChangeCipherSpec
 		return nil, err
 	}
 	if _, _, err := conn.consumeRecord(); err != nil { // client Finished stand-in
