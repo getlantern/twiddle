@@ -216,8 +216,8 @@ type Conn struct {
 	// afterMax records whether the last record sent was a max-size one from
 	// flush, so the next flush's first record is shaped as the tail of that
 	// run. It has no timer: see "The record after a max run" in
-	// docs/framing.md. Records sent outside flush, and a failed flush, clear
-	// it. Guarded by wireMu.
+	// docs/framing.md. Records sent outside flush clear it. Guarded by
+	// wireMu.
 	afterMax bool
 
 	// closeOnce guards the close_notify alert: Close may be called more than
@@ -356,7 +356,6 @@ func (c *Conn) flush(data []byte) error {
 		c.afterMax = take == maxPlaintext
 		if len(out) >= writeBatch || len(data) == 0 {
 			if _, err := c.raw.Write(out); err != nil {
-				c.afterMax = false
 				return err
 			}
 			out = out[:0]

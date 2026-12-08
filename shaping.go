@@ -46,7 +46,9 @@ var (
 const recordOverhead = 16 // AEAD tag; the inner content-type byte is counted separately
 
 // serverTailModes are the wire lengths a server's short record takes when it
-// follows a run of max-size records in the same burst. Of 654 such records in
+// follows a run of max-size records, measured in the same burst (no short
+// record follows one later in the capture; see docs/framing.md for why the
+// code applies them whenever the next record is short). Of 654 such records in
 // the capture, 488 were 100 bytes or less, and 453 of those were 26 (315) or
 // 53 (138): the empty END_STREAM DATA frame, and a run's spilled h2 frame
 // headers (four 16 KiB DATA frames carry 36 bytes of headers past the max

@@ -149,7 +149,8 @@ That memory has no timer, deliberately. In the capture, all 488 short records th
 within 828 µs, and the 47 records that follow one more than 1 ms later are all over 100 bytes: a short record
 arriving late after a max run is off-profile *whatever its length*, and twiddle cannot change when its
 peer's application writes. What it can choose is the length, and a tail length keeps the sequence of lengths
-on-profile. A time window would also be measured in the wrong place: twiddle sees when its socket write
+on-profile. The same holds when the peer has sent records in between: the record after the max run is still the next one
+in the server's direction, and still off-profile if it is short. A time window would also be measured in the wrong place: twiddle sees when its socket write
 returns, not when the bytes leave, so behind a full send buffer a write "after the window" still goes out
 directly behind the max-size record. Only remainders that would
 have padded to 34 move, to 53, so the cost is at most 19 bytes per write that ends this way, about 0.06% of a

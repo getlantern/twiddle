@@ -195,6 +195,25 @@ func TestOneWriteSealsItsRecordsIntoOneSocketWrite(t *testing.T) {
 	}
 }
 
+// recordLengths returns the length field of each record on wire, failing on a
+// record cut short or bytes left after the last one.
+func recordLengths(t testing.TB, wire []byte) []int {
+	t.Helper()
+	var lens []int
+	for len(wire) > 0 {
+		if len(wire) < recordHeaderLen {
+			t.Fatalf("%d stray bytes after the last record", len(wire))
+		}
+		n := int(binary.BigEndian.Uint16(wire[3:5]))
+		if len(wire) < recordHeaderLen+n {
+			t.Fatalf("a %d-byte record is cut short at %d bytes", n, len(wire)-recordHeaderLen)
+		}
+		lens = append(lens, n)
+		wire = wire[recordHeaderLen+n:]
+	}
+	return lens
+}
+
 // TestABulkFrameEndsInARealServerTail writes what yamux sends for a 32 KiB
 // body, its 12-byte header and the body in one Write, and other runs, and
 // reads the record lengths off the wire. A real server's run of max-size
@@ -226,20 +245,7 @@ func TestABulkFrameEndsInARealServerTail(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		var got []int
-		wire := gate.wire()
-		for len(wire) >= recordHeaderLen {
-			n := int(binary.BigEndian.Uint16(wire[3:5]))
-			if len(wire) < recordHeaderLen+n {
-				t.Fatalf("writes %v: a %d-byte record is cut short at %d bytes", tc.writes, n, len(wire))
-			}
-			got = append(got, n)
-			wire = wire[recordHeaderLen+n:]
-		}
-		if len(wire) != 0 {
-			t.Fatalf("writes %v: %d stray bytes after the last record", tc.writes, len(wire))
-		}
-		if !slices.Equal(got, tc.want) {
+		if got := recordLengths(t, gate.wire()); !slices.Equal(got, tc.want) {
 			t.Errorf("writes %v went out as records %v, want %v", tc.writes, got, tc.want)
 		}
 	}
@@ -264,12 +270,7 @@ func TestARecordSentOutsideFlushEndsTheRun(t *testing.T) {
 	if _, err := w.Write(make([]byte, 12)); err != nil {
 		t.Fatal(err)
 	}
-	var got []int
-	for wire := gate.wire(); len(wire) >= recordHeaderLen; {
-		n := int(binary.BigEndian.Uint16(wire[3:5]))
-		got = append(got, n)
-		wire = wire[recordHeaderLen+n:]
-	}
+	got := recordLengths(t, gate.wire())
 	if want := []int{16401, 16401, 117, 34}; !slices.Equal(got, want) {
 		t.Fatalf("records %v, want %v", got, want)
 	}
