@@ -224,19 +224,22 @@ func TestAWriteSpanningSeveralBatchesArrivesIntact(t *testing.T) {
 		t.Fatalf("a %d-byte Write took %d socket writes, want several", len(payload), len(batches))
 	}
 	for i, b := range batches {
-		lastRecord := 0
-		for p := 0; p < len(b); {
+		lastRecord, p := 0, 0
+		for p < len(b) {
 			if p+recordHeaderLen > len(b) {
-				t.Fatalf("write %d ends mid-header", i)
+				t.Fatalf("write %d ends mid-header", i+1)
 			}
 			lastRecord = recordHeaderLen + int(binary.BigEndian.Uint16(b[p+3:p+5]))
 			p += lastRecord
 		}
+		if p != len(b) {
+			t.Fatalf("write %d of %d ends mid-record", i+1, len(batches))
+		}
 		if i < len(batches)-1 && len(b) < writeBatch {
-			t.Fatalf("write %d of %d carried %d bytes, below writeBatch %d", i, len(batches), len(b), writeBatch)
+			t.Fatalf("write %d of %d carried %d bytes, below writeBatch %d", i+1, len(batches), len(b), writeBatch)
 		}
 		if len(b)-lastRecord >= writeBatch {
-			t.Fatalf("write %d had %d bytes before its last record; it should have gone out at writeBatch %d", i, len(b)-lastRecord, writeBatch)
+			t.Fatalf("write %d had %d bytes before its last record; it should have gone out at writeBatch %d", i+1, len(b)-lastRecord, writeBatch)
 		}
 	}
 	writes := len(batches)
