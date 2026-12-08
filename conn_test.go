@@ -214,16 +214,24 @@ func TestAWriteSpanningSeveralBatchesArrivesIntact(t *testing.T) {
 	if _, err := w.Write(payload); err != nil {
 		t.Fatal(err)
 	}
-	// Each socket write but the last carries at least writeBatch bytes, so more
-	// than this many writes means it fell back towards one per record.
-	maxWrites := len(gate.wire())/writeBatch + 1
-	if n := gate.count(); n < 4 || n > maxWrites {
-		t.Fatalf("a %d-byte Write took %d socket writes, want 4..%d", len(payload), n, maxWrites)
+	// flush writes once a batch reaches writeBatch, so every write but the last
+	// carries at least that much, and none carries more than one record past it.
+	wireLen, writes := len(gate.wire()), gate.count()
+	maxWrites := wireLen/writeBatch + 1
+	minWrites := (wireLen + writeBatch + recordHeaderLen + maxCiphertext - 1) / (writeBatch + recordHeaderLen + maxCiphertext)
+	if writes < max(minWrites, 2) || writes > maxWrites {
+		t.Fatalf("a %d-byte Write took %d socket writes, want %d..%d", len(payload), writes, max(minWrites, 2), maxWrites)
 	}
 	// Ends the stream the way a peer would, so the read below stops on
 	// close_notify rather than on the recording running out.
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
+	}
+	gate.mu.Lock()
+	last := len(gate.records[len(gate.records)-1])
+	gate.mu.Unlock()
+	if gate.count() != writes+1 || last != closeNotifyWire {
+		t.Fatalf("Close added %d writes, the last %d bytes; want one %d-byte close_notify", gate.count()-writes, last, closeNotifyWire)
 	}
 
 	peer, err := NewConn(&replayConn{r: bytes.NewReader(gate.wire())}, sess, true, nil)
