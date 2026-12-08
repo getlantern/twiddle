@@ -180,7 +180,7 @@ func TestOneWriteSealsItsRecordsIntoOneSocketWrite(t *testing.T) {
 	}
 
 	wire := gate.wire()
-	_, pads := shapeWrite(BrowsingShaper(true), len(payload))
+	_, pads := shapeWrite(t, BrowsingShaper(true), len(payload))
 	for _, padTo := range pads {
 		if len(wire) < recordHeaderLen {
 			t.Fatal("wire ended before the shaper's records did")
@@ -196,18 +196,24 @@ func TestOneWriteSealsItsRecordsIntoOneSocketWrite(t *testing.T) {
 }
 
 // TestABulkFrameEndsInARealServerTail writes what yamux sends for a 32 KiB
-// body, its 12-byte header and the body in one Write, and reads the record
-// lengths off the wire. A real server's run of max-size records ends in a 26- or
-// 53-byte record; the 12-byte remainder must land on one of those, not on 34.
+// body, its 12-byte header and the body in one Write, and other runs, and
+// reads the record lengths off the wire. A real server's run of max-size
+// records ends in a 26- or 53-byte record; a short remainder must land on one
+// of those, not on 34, whether it shares the run's Write or follows it.
 func TestABulkFrameEndsInARealServerTail(t *testing.T) {
 	for _, tc := range []struct {
-		n    int
-		want []int
+		writes []int
+		want   []int
 	}{
-		{32<<10 + 12, []int{16401, 16401, 53}},
-		{16<<10 + 12, []int{16401, 53}},
-		{16<<10 + 9, []int{16401, 26}},
-		{16<<10 + 4000, []int{16401, 4246}},
+		{[]int{32<<10 + 12}, []int{16401, 16401, 53}},
+		{[]int{16<<10 + 12}, []int{16401, 53}},
+		{[]int{16<<10 + 9}, []int{16401, 26}},
+		{[]int{16<<10 + 4000}, []int{16401, 4246}},
+		// A short Write after a bulk one ends the same run: a 32 KiB copy
+		// buffer, or yamux's window update after a data frame.
+		{[]int{32 << 10, 12}, []int{16401, 16401, 53}},
+		// Only the record right after a max-size one is a tail.
+		{[]int{32 << 10, 12, 12}, []int{16401, 16401, 53, 34}},
 	} {
 		gate := newGateConn()
 		close(gate.release)
@@ -215,17 +221,26 @@ func TestABulkFrameEndsInARealServerTail(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.Write(make([]byte, tc.n)); err != nil {
-			t.Fatal(err)
+		for _, n := range tc.writes {
+			if _, err := w.Write(make([]byte, n)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		var got []int
-		for wire := gate.wire(); len(wire) >= recordHeaderLen; {
+		wire := gate.wire()
+		for len(wire) >= recordHeaderLen {
 			n := int(binary.BigEndian.Uint16(wire[3:5]))
+			if len(wire) < recordHeaderLen+n {
+				t.Fatalf("writes %v: a %d-byte record is cut short at %d bytes", tc.writes, n, len(wire))
+			}
 			got = append(got, n)
 			wire = wire[recordHeaderLen+n:]
 		}
+		if len(wire) != 0 {
+			t.Fatalf("writes %v: %d stray bytes after the last record", tc.writes, len(wire))
+		}
 		if !slices.Equal(got, tc.want) {
-			t.Errorf("a %d-byte write went out as records %v, want %v", tc.n, got, tc.want)
+			t.Errorf("writes %v went out as records %v, want %v", tc.writes, got, tc.want)
 		}
 	}
 }

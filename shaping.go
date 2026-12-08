@@ -64,18 +64,21 @@ type Shaper interface {
 	Next(available int) (take, padTo int)
 }
 
-// TailShaper is a Shaper that shapes the record following a max-size record in
-// the same write differently from a record that starts one. A bulk write ends
-// in a short remainder after its max-size records, and that remainder's size
-// is seen by a censor as part of the burst.
+// TailShaper is a Shaper that shapes the record following a max-size record
+// differently from any other. A bulk write ends in a short remainder after its
+// max-size records, and a short write can follow a bulk one, and a censor sees
+// that record's size as the end of the run.
+//
+// Conn finds it by type assertion, so a wrapper around a TailShaper must
+// implement NextAfterMax itself, or tails go back to being shaped by Next.
 type TailShaper interface {
 	Shaper
 	// NextAfterMax is Next for the record that follows a max-size record.
 	NextAfterMax(available int) (take, padTo int)
 }
 
-// nextRecord asks sh for the next record of a write, using NextAfterMax when
-// the previous record was max-size and sh supports it.
+// nextRecord asks sh for the next record, using NextAfterMax when the previous
+// record sent was max-size and sh supports it.
 func nextRecord(sh Shaper, available int, afterMax bool) (take, padTo int) {
 	if ts, ok := sh.(TailShaper); ok && afterMax {
 		return ts.NextAfterMax(available)

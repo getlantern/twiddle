@@ -213,6 +213,10 @@ type Conn struct {
 	// records must reach the wire in that order, because the peer decrypts
 	// against its own monotonic counter.
 	wireMu sync.Mutex
+	// afterMax records whether the last application_data record sent was
+	// max-size, so the next one is shaped as the tail of that run even when it
+	// comes from a later Write. Guarded by wireMu.
+	afterMax bool
 
 	// closeOnce guards the close_notify alert: Close may be called more than
 	// once, and a second alert would itself be the anomaly.
@@ -340,15 +344,14 @@ func (c *Conn) flush(data []byte) error {
 	bp := sealPool.Get().(*[]byte)
 	out := (*bp)[:0]
 	defer func() { *bp = out[:0]; sealPool.Put(bp) }()
-	afterMax := false
 	for len(data) > 0 {
-		take, padTo := nextRecord(c.shaper, len(data), afterMax)
+		take, padTo := nextRecord(c.shaper, len(data), c.afterMax)
 		if take <= 0 || take > len(data) {
 			take = len(data)
 		}
 		out = c.appendRecord(out, contentAppData, data[:take], padTo)
 		data = data[take:]
-		afterMax = take == maxPlaintext
+		c.afterMax = take == maxPlaintext
 		if len(out) >= writeBatch || len(data) == 0 {
 			if _, err := c.raw.Write(out); err != nil {
 				return err
