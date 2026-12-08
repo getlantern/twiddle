@@ -196,9 +196,9 @@ func TestOneWriteSealsItsRecordsIntoOneSocketWrite(t *testing.T) {
 	}
 }
 
-// A Write larger than writeBatch goes out in several socket writes from one
-// reused buffer. The sequence must run on across them, or the peer fails to
-// decrypt the first record of the second batch.
+// A Write larger than writeBatch goes out in several bounded socket writes. The
+// sequence must run on across them, or the peer fails to decrypt the first
+// record of the second batch.
 func TestAWriteSpanningSeveralBatchesArrivesIntact(t *testing.T) {
 	sess := testSession(t)
 	gate := newGateConn()
@@ -214,8 +214,16 @@ func TestAWriteSpanningSeveralBatchesArrivesIntact(t *testing.T) {
 	if _, err := w.Write(payload); err != nil {
 		t.Fatal(err)
 	}
-	if n := gate.count(); n < 4 {
-		t.Fatalf("a %d-byte Write took %d socket writes; it should span at least 4 batches", len(payload), n)
+	// Each socket write but the last carries at least writeBatch bytes, so more
+	// than this many writes means it fell back towards one per record.
+	maxWrites := len(gate.wire())/writeBatch + 1
+	if n := gate.count(); n < 4 || n > maxWrites {
+		t.Fatalf("a %d-byte Write took %d socket writes, want 4..%d", len(payload), n, maxWrites)
+	}
+	// Ends the stream the way a peer would, so the read below stops on
+	// close_notify rather than on the recording running out.
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	peer, err := NewConn(&replayConn{r: bytes.NewReader(gate.wire())}, sess, true, nil)
@@ -224,7 +232,7 @@ func TestAWriteSpanningSeveralBatchesArrivesIntact(t *testing.T) {
 	}
 	got, err := io.ReadAll(peer)
 	if err != nil {
-		t.Fatalf("peer could not decrypt across batches: %v", err)
+		t.Fatalf("peer read failed: %v", err)
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("peer read %d bytes, want %d intact", len(got), len(payload))
