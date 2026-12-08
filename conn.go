@@ -322,7 +322,11 @@ func (c *Conn) Write(b []byte) (int, error) {
 		// trade places so a contended connection stops allocating.
 		data, c.wbuf, spare = c.wbuf, spare, c.wbuf
 	}
-	c.wbuf = spare
+	// Both are empty now. Keep whichever has room, or the next contended Write
+	// allocates afresh.
+	if cap(spare) > cap(c.wbuf) {
+		c.wbuf = spare
+	}
 	c.flushing = false
 	c.wmu.Unlock()
 	return len(b), nil
