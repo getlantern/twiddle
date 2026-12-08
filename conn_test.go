@@ -251,6 +251,35 @@ func TestABulkFrameEndsInARealServerTail(t *testing.T) {
 	}
 }
 
+// padToMax takes less than a full record but pads it to max size, as a custom
+// shaper may.
+type padToMax struct{ TailShaper }
+
+func (p padToMax) Next(available int) (int, int) {
+	if available > 16000 {
+		return 16000, maxInner
+	}
+	return p.TailShaper.Next(available)
+}
+
+// TestAPaddedMaxRecordStartsARun: whether a record is max-size is decided by
+// its length on the wire, not by how much payload it carries.
+func TestAPaddedMaxRecordStartsARun(t *testing.T) {
+	gate := newGateConn()
+	close(gate.release)
+	sh := padToMax{BrowsingShaper(true).(TailShaper)}
+	w, err := NewConn(gate, testSession(t), false, sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(make([]byte, 16000+12)); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := recordLengths(t, gate.wire()), []int{16401, 53}; !slices.Equal(got, want) {
+		t.Fatalf("records %v, want %v", got, want)
+	}
+}
+
 // TestARecordSentOutsideFlushEndsTheRun: after a max-size record, a record
 // written directly (a handshake stand-in, close_notify) is what follows it on
 // the wire, so the next Write is no longer its tail.

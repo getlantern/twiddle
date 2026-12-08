@@ -38,7 +38,7 @@ func shapeWrite(t testing.TB, sh Shaper, n int) (takes, pads []int) {
 		}
 		takes, pads = append(takes, take), append(pads, padTo)
 		n -= take
-		afterMax = take == maxPlaintext
+		afterMax = innerLen(take, padTo) == maxInner
 	}
 	return takes, pads
 }

@@ -353,7 +353,7 @@ func (c *Conn) flush(data []byte) error {
 		}
 		out = c.appendRecord(out, contentAppData, data[:take], padTo)
 		data = data[take:]
-		c.afterMax = take == maxPlaintext
+		c.afterMax = innerLen(take, padTo) == maxInner
 		if len(out) >= writeBatch || len(data) == 0 {
 			if _, err := c.raw.Write(out); err != nil {
 				return err
@@ -364,14 +364,20 @@ func (c *Conn) flush(data []byte) error {
 	return nil
 }
 
+// innerLen is the inner length appendRecord gives a record of take payload
+// bytes padded to padTo: what the record's size on the wire follows from.
+func innerLen(take, padTo int) int {
+	if padTo > take+1 && padTo <= maxInner {
+		return padTo
+	}
+	return take + 1
+}
+
 // appendRecord seals one record onto out and advances the send sequence. The
 // caller must hold wireMu, and must put the records on the wire in the order
 // they were appended: the sequence number IS the nonce the peer expects next.
 func (c *Conn) appendRecord(out []byte, typ byte, payload []byte, padTo int) []byte {
-	innerLen := len(payload) + 1
-	if padTo > innerLen && padTo <= maxInner {
-		innerLen = padTo
-	}
+	innerLen := innerLen(len(payload), padTo)
 	overhead := c.send.Overhead()
 	start := len(out)
 	out = slices.Grow(out, recordHeaderLen+innerLen+overhead)
