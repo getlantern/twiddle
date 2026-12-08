@@ -9,7 +9,6 @@ import (
 	"net"
 	"slices"
 	"testing"
-	"time"
 )
 
 // testTranscript is a fixed stand-in for the opening, for tests that only need
@@ -200,8 +199,7 @@ func TestOneWriteSealsItsRecordsIntoOneSocketWrite(t *testing.T) {
 // body, its 12-byte header and the body in one Write, and other runs, and
 // reads the record lengths off the wire. A real server's run of max-size
 // records ends in a 26- or 53-byte record; a short remainder must land on one
-// of those, not on 34, whether it shares the run's Write or follows it in the
-// same burst.
+// of those, not on 34, whether it shares the run's Write or follows it.
 func TestABulkFrameEndsInARealServerTail(t *testing.T) {
 	for _, tc := range []struct {
 		writes []int
@@ -216,9 +214,6 @@ func TestABulkFrameEndsInARealServerTail(t *testing.T) {
 		{[]int{32 << 10, 12}, []int{16401, 16401, 53}},
 		// Only the record right after a max-size one is a tail.
 		{[]int{32 << 10, 12, 12}, []int{16401, 16401, 53, 34}},
-		// A short Write after a pause opens a new burst, so it is no tail:
-		// in the capture none follows a max-size record that late.
-		{[]int{32 << 10, -1, 12}, []int{16401, 16401, 34}},
 	} {
 		gate := newGateConn()
 		close(gate.release)
@@ -226,13 +221,7 @@ func TestABulkFrameEndsInARealServerTail(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		clock := time.Unix(0, 0)
-		w.now = func() time.Time { return clock }
 		for _, n := range tc.writes {
-			if n < 0 { // a pause just past tailWindow
-				clock = clock.Add(tailWindow)
-				continue
-			}
 			if _, err := w.Write(make([]byte, n)); err != nil {
 				t.Fatal(err)
 			}
@@ -253,6 +242,36 @@ func TestABulkFrameEndsInARealServerTail(t *testing.T) {
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("writes %v went out as records %v, want %v", tc.writes, got, tc.want)
 		}
+	}
+}
+
+// TestARecordSentOutsideFlushEndsTheRun: after a max-size record, a record
+// written directly (a handshake stand-in, close_notify) is what follows it on
+// the wire, so the next Write is no longer its tail.
+func TestARecordSentOutsideFlushEndsTheRun(t *testing.T) {
+	gate := newGateConn()
+	close(gate.release)
+	w, err := NewConn(gate, testSession(t), false, BrowsingShaper(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(make([]byte, 32<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.writeRecord(contentAppData, make([]byte, 100), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(make([]byte, 12)); err != nil {
+		t.Fatal(err)
+	}
+	var got []int
+	for wire := gate.wire(); len(wire) >= recordHeaderLen; {
+		n := int(binary.BigEndian.Uint16(wire[3:5]))
+		got = append(got, n)
+		wire = wire[recordHeaderLen+n:]
+	}
+	if want := []int{16401, 16401, 117, 34}; !slices.Equal(got, want) {
+		t.Fatalf("records %v, want %v", got, want)
 	}
 }
 

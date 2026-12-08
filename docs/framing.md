@@ -142,10 +142,16 @@ What it must not be is a length no server uses there. Padded like any other shor
 lands on 34, which never follows a max-size record in the capture. The server shaper is therefore a
 `TailShaper`: `flush` asks it to shape the record after a max-size one with `NextAfterMax`, which pads a
 remainder that fits to 26 or 53 (`serverTailModes`) and shapes anything larger as usual. The Conn remembers
-when its last record was max-size, so this also covers a short write that follows a bulk one in the same
-burst: a server copying in 32 KiB chunks, or yamux's window update after a data frame. That memory lasts 1 ms
-(`tailWindow`). In the capture all 488 short records that follow a max-size one do so within 828 µs, and
-none comes later, so a short write after a pause opens a new burst and is shaped like any other record. Only remainders that would
+whether its last record was max-size, so this also covers a short write that follows a bulk one: a server
+copying in 32 KiB chunks, or yamux's window update after a data frame.
+
+That memory has no timer, deliberately. In the capture, all 488 short records that follow a max-size one do so
+within 828 µs, and the 47 records that follow one more than 1 ms later are all over 100 bytes: a short record
+arriving late after a max run is off-profile *whatever its length*, and twiddle cannot change when its
+peer's application writes. What it can choose is the length, and a tail length keeps the sequence of lengths
+on-profile. A time window would also be measured in the wrong place: twiddle sees when its socket write
+returns, not when the bytes leave, so behind a full send buffer a write "after the window" still goes out
+directly behind the max-size record. Only remainders that would
 have padded to 34 move, to 53, so the cost is at most 19 bytes per write that ends this way, about 0.06% of a
 32 KiB frame.
 
