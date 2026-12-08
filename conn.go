@@ -340,13 +340,15 @@ func (c *Conn) flush(data []byte) error {
 	bp := sealPool.Get().(*[]byte)
 	out := (*bp)[:0]
 	defer func() { *bp = out[:0]; sealPool.Put(bp) }()
+	afterMax := false
 	for len(data) > 0 {
-		take, padTo := c.shaper.Next(len(data))
+		take, padTo := nextRecord(c.shaper, len(data), afterMax)
 		if take <= 0 || take > len(data) {
 			take = len(data)
 		}
 		out = c.appendRecord(out, contentAppData, data[:take], padTo)
 		data = data[take:]
+		afterMax = take == maxPlaintext
 		if len(out) >= writeBatch || len(data) == 0 {
 			if _, err := c.raw.Write(out); err != nil {
 				return err

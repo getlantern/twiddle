@@ -45,10 +45,42 @@ var (
 
 const recordOverhead = 16 // AEAD tag; the inner content-type byte is counted separately
 
+// serverTailModes are the wire lengths a server's short record takes when it
+// follows a run of max-size records in the same burst. Of 654 such records in
+// the capture, 488 were 100 bytes or less, and 453 of those were 26 (315) or
+// 53 (138): the empty END_STREAM DATA frame, and a run's spilled h2 frame
+// headers (four 16 KiB DATA frames carry 36 bytes of headers past the max
+// records; 36+1+16 = 53). 34, where a small remainder lands by default, never
+// follows a max run there.
+//
+// The client direction has no such list: real clients sent 7 max-size records
+// in the whole capture, none followed by a short one, so there is nothing to
+// fit and client tails are shaped like any other record.
+var serverTailModes = []int{26, 53}
+
 // Shaper decides the next record given how many payload bytes are pending.
 // take is how many to consume; padTo is the inner length to pad that record to.
 type Shaper interface {
 	Next(available int) (take, padTo int)
+}
+
+// TailShaper is a Shaper that shapes the record following a max-size record in
+// the same write differently from a record that starts one. A bulk write ends
+// in a short remainder after its max-size records, and that remainder's size
+// is seen by a censor as part of the burst.
+type TailShaper interface {
+	Shaper
+	// NextAfterMax is Next for the record that follows a max-size record.
+	NextAfterMax(available int) (take, padTo int)
+}
+
+// nextRecord asks sh for the next record of a write, using NextAfterMax when
+// the previous record was max-size and sh supports it.
+func nextRecord(sh Shaper, available int, afterMax bool) (take, padTo int) {
+	if ts, ok := sh.(TailShaper); ok && afterMax {
+		return ts.NextAfterMax(available)
+	}
+	return sh.Next(available)
 }
 
 // ShaperFunc adapts a function to Shaper.
@@ -88,7 +120,7 @@ func BrowsingShaper(isServer bool) Shaper {
 		}
 	}
 
-	return ShaperFunc(func(available int) (int, int) {
+	next := ShaperFunc(func(available int) (int, int) {
 		need := available + 1 // payload plus the inner content-type byte
 
 		// Small enough for a single non-max record: pad up to the nearest mode.
@@ -107,4 +139,32 @@ func BrowsingShaper(isServer bool) Shaper {
 		// which is what a real server does with a multi-KB response.
 		return bulk - 1, bulk
 	})
+	if !isServer {
+		return next
+	}
+	tails := make([]int, 0, len(serverTailModes))
+	for _, m := range serverTailModes {
+		tails = append(tails, m-recordOverhead)
+	}
+	return browsingServerShaper{next: next, tails: tails}
+}
+
+// browsingServerShaper pads a short remainder after a max-size record to a
+// length real servers use there (serverTailModes), and shapes everything else
+// as BrowsingShaper does.
+type browsingServerShaper struct {
+	next  ShaperFunc
+	tails []int // inner lengths, ascending
+}
+
+func (s browsingServerShaper) Next(available int) (int, int) { return s.next(available) }
+
+func (s browsingServerShaper) NextAfterMax(available int) (int, int) {
+	need := available + 1
+	for _, v := range s.tails {
+		if v >= need {
+			return available, v
+		}
+	}
+	return s.next(available)
 }

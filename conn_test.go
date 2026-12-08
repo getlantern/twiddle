@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"testing"
 )
 
@@ -178,11 +179,9 @@ func TestOneWriteSealsItsRecordsIntoOneSocketWrite(t *testing.T) {
 		t.Fatalf("one Write took %d socket writes, want 1", n)
 	}
 
-	sh := BrowsingShaper(true)
 	wire := gate.wire()
-	for left := len(payload); left > 0; {
-		take, padTo := sh.Next(left)
-		left -= take
+	_, pads := shapeWrite(BrowsingShaper(true), len(payload))
+	for _, padTo := range pads {
 		if len(wire) < recordHeaderLen {
 			t.Fatal("wire ended before the shaper's records did")
 		}
@@ -193,6 +192,41 @@ func TestOneWriteSealsItsRecordsIntoOneSocketWrite(t *testing.T) {
 	}
 	if len(wire) != 0 {
 		t.Fatalf("%d bytes after the shaped records", len(wire))
+	}
+}
+
+// TestABulkFrameEndsInARealServerTail writes what yamux sends for a 32 KiB
+// body, its 12-byte header and the body in one Write, and reads the record
+// lengths off the wire. A real server's run of max-size records ends in a 26- or
+// 53-byte record; the 12-byte remainder must land on one of those, not on 34.
+func TestABulkFrameEndsInARealServerTail(t *testing.T) {
+	for _, tc := range []struct {
+		n    int
+		want []int
+	}{
+		{32<<10 + 12, []int{16401, 16401, 53}},
+		{16<<10 + 12, []int{16401, 53}},
+		{16<<10 + 9, []int{16401, 26}},
+		{16<<10 + 4000, []int{16401, 4246}},
+	} {
+		gate := newGateConn()
+		close(gate.release)
+		w, err := NewConn(gate, testSession(t), false, BrowsingShaper(true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(make([]byte, tc.n)); err != nil {
+			t.Fatal(err)
+		}
+		var got []int
+		for wire := gate.wire(); len(wire) >= recordHeaderLen; {
+			n := int(binary.BigEndian.Uint16(wire[3:5]))
+			got = append(got, n)
+			wire = wire[recordHeaderLen+n:]
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("a %d-byte write went out as records %v, want %v", tc.n, got, tc.want)
+		}
 	}
 }
 

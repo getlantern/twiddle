@@ -21,6 +21,23 @@ func modesFor(isServer bool) map[int]bool {
 	return out
 }
 
+// shapeWrite returns the records flush makes of one n-byte Write, as payload
+// taken and inner length padded to, choosing each with nextRecord as flush
+// does.
+func shapeWrite(sh Shaper, n int) (takes, pads []int) {
+	afterMax := false
+	for n > 0 {
+		take, padTo := nextRecord(sh, n, afterMax)
+		if take <= 0 || take > n {
+			take = n
+		}
+		takes, pads = append(takes, take), append(pads, padTo)
+		n -= take
+		afterMax = take == maxPlaintext
+	}
+	return takes, pads
+}
+
 // TestShaperOverheadIsBounded is the regression guard. Pad-only shaping
 // amplified the single most common payload size (an MTU-sized inner record,
 // ~1400 B) by 11.9x, because it jumped from the 1379 mode to the 16385 one
@@ -29,21 +46,13 @@ func TestShaperOverheadIsBounded(t *testing.T) {
 	for _, isServer := range []bool{false, true} {
 		sh := BrowsingShaper(isServer)
 		for _, payload := range []int{1, 87, 500, 1379, 1400, 1500, 2000, 4000, 8000, 40000, 200000} {
-			remaining, wire, records := payload, 0, 0
-			for remaining > 0 {
-				take, padTo := sh.Next(remaining)
-				if take <= 0 {
-					t.Fatalf("shaper made no progress at %d bytes", remaining)
-				}
-				if take > remaining {
-					take = remaining
-				}
+			takes, pads := shapeWrite(sh, payload)
+			if len(takes) > 5000 {
+				t.Fatalf("payload %d fragmented into >5000 records", payload)
+			}
+			wire, records := 0, len(takes)
+			for _, padTo := range pads {
 				wire += recordHeaderLen + padTo + recordOverhead
-				remaining -= take
-				records++
-				if records > 5000 {
-					t.Fatalf("payload %d fragmented into >5000 records", payload)
-				}
 			}
 			ratio := float64(wire) / float64(payload)
 			limit := 1.7
@@ -64,19 +73,26 @@ func TestEveryRecordLandsOnAMeasuredMode(t *testing.T) {
 	for _, isServer := range []bool{false, true} {
 		allowed := modesFor(isServer)
 		sh := BrowsingShaper(isServer)
-		for payload := 1; payload <= 6000; payload++ {
-			remaining := payload
-			for remaining > 0 {
-				take, padTo := sh.Next(remaining)
-				if take > remaining {
-					take = remaining
-				}
-				wire := padTo + recordOverhead
-				if !allowed[wire] {
+		// Every size up to 6000, and for the server every size across the
+		// first two max-record boundaries, where a short tail follows a
+		// max-size record. (The client's max record, 16401, is not among the
+		// client modes, whose max is 16408: a separate mismatch.)
+		var payloads []int
+		for p := 1; p <= 6000; p++ {
+			payloads = append(payloads, p)
+		}
+		for k := 1; isServer && k <= 2; k++ {
+			for p := k*maxPlaintext - 100; p <= k*maxPlaintext+6000; p++ {
+				payloads = append(payloads, p)
+			}
+		}
+		for _, payload := range payloads {
+			_, pads := shapeWrite(sh, payload)
+			for _, padTo := range pads {
+				if wire := padTo + recordOverhead; !allowed[wire] {
 					t.Fatalf("isServer=%v payload %d produced a %d-byte record, not a measured mode",
 						isServer, payload, wire)
 				}
-				remaining -= take
 			}
 		}
 	}
@@ -85,21 +101,49 @@ func TestEveryRecordLandsOnAMeasuredMode(t *testing.T) {
 func TestShaperNeverLosesBytes(t *testing.T) {
 	sh := BrowsingShaper(true)
 	for payload := 1; payload < 50000; payload += 313 {
-		remaining, moved := payload, 0
-		for remaining > 0 {
-			take, padTo := sh.Next(remaining)
-			if take > remaining {
-				take = remaining
-			}
-			if padTo < take+1 {
-				t.Fatalf("padTo %d cannot hold %d payload + type byte", padTo, take)
+		moved := 0
+		takes, pads := shapeWrite(sh, payload)
+		for i, take := range takes {
+			if pads[i] < take+1 {
+				t.Fatalf("padTo %d cannot hold %d payload + type byte", pads[i], take)
 			}
 			moved += take
-			remaining -= take
 		}
 		if moved != payload {
 			t.Fatalf("payload %d: shaper moved %d bytes", payload, moved)
 		}
+	}
+}
+
+// TestServerTailAfterAMaxRecordTakesARealTailLength: a short remainder after a
+// max-size record is padded to a length real servers send there, and a
+// remainder too large for one is shaped like any other record.
+func TestServerTailAfterAMaxRecordTakesARealTailLength(t *testing.T) {
+	sh, ok := BrowsingShaper(true).(TailShaper)
+	if !ok {
+		t.Fatal("the server shaper does not shape tails")
+	}
+	real := map[int]bool{}
+	for _, m := range serverTailModes {
+		real[m] = true
+	}
+	largest := serverTailModes[len(serverTailModes)-1] - recordOverhead - 1
+	for available := 1; available <= 2000; available++ {
+		take, padTo := sh.NextAfterMax(available)
+		if available <= largest {
+			if take != available || !real[padTo+recordOverhead] {
+				t.Fatalf("tail of %d bytes became a %d-byte record taking %d; want all of it in one of %v",
+					available, padTo+recordOverhead, take, serverTailModes)
+			}
+			continue
+		}
+		if wantTake, wantPad := sh.Next(available); take != wantTake || padTo != wantPad {
+			t.Fatalf("tail of %d bytes shaped (%d, %d), want Next's (%d, %d)",
+				available, take, padTo, wantTake, wantPad)
+		}
+	}
+	if _, ok := BrowsingShaper(false).(TailShaper); ok {
+		t.Fatal("the client shaper has no measured tail lengths to use")
 	}
 }
 
