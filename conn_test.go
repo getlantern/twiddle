@@ -214,14 +214,32 @@ func TestAWriteSpanningSeveralBatchesArrivesIntact(t *testing.T) {
 	if _, err := w.Write(payload); err != nil {
 		t.Fatal(err)
 	}
-	// flush writes once a batch reaches writeBatch, so every write but the last
-	// carries at least that much, and none carries more than one record past it.
-	wireLen, writes := len(gate.wire()), gate.count()
-	maxWrites := wireLen/writeBatch + 1
-	minWrites := (wireLen + writeBatch + recordHeaderLen + maxCiphertext - 1) / (writeBatch + recordHeaderLen + maxCiphertext)
-	if writes < max(minWrites, 2) || writes > maxWrites {
-		t.Fatalf("a %d-byte Write took %d socket writes, want %d..%d", len(payload), writes, max(minWrites, 2), maxWrites)
+	// flush writes once a batch reaches writeBatch. So every write but the last
+	// is at least that long, and each was still short of it before its final
+	// record went in. That holds whatever sizes the shaper picks.
+	gate.mu.Lock()
+	batches := append([][]byte(nil), gate.records...)
+	gate.mu.Unlock()
+	if len(batches) < 2 {
+		t.Fatalf("a %d-byte Write took %d socket writes, want several", len(payload), len(batches))
 	}
+	for i, b := range batches {
+		lastRecord := 0
+		for p := 0; p < len(b); {
+			if p+recordHeaderLen > len(b) {
+				t.Fatalf("write %d ends mid-header", i)
+			}
+			lastRecord = recordHeaderLen + int(binary.BigEndian.Uint16(b[p+3:p+5]))
+			p += lastRecord
+		}
+		if i < len(batches)-1 && len(b) < writeBatch {
+			t.Fatalf("write %d of %d carried %d bytes, below writeBatch %d", i, len(batches), len(b), writeBatch)
+		}
+		if len(b)-lastRecord >= writeBatch {
+			t.Fatalf("write %d had %d bytes before its last record; it should have gone out at writeBatch %d", i, len(b)-lastRecord, writeBatch)
+		}
+	}
+	writes := len(batches)
 	// Ends the stream the way a peer would, so the read below stops on
 	// close_notify rather than on the recording running out.
 	if err := w.Close(); err != nil {
