@@ -665,11 +665,13 @@ func (c *Conn) release(bp *[]byte) {
 // second alert would itself be the anomaly.
 //
 // During the start-shaping schedule Close first waits, at most
-// startCloseWait, for the schedule to deliver what Writes queued.
+// startCloseWait, for the schedule to deliver what Writes queued. If the peer
+// has not taken it by then, Close skips close_notify, which would queue
+// behind it, and closes the socket.
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
-		if s := c.start; s != nil {
-			s.awaitDelivery()
+		if s := c.start; s != nil && !s.awaitDelivery() {
+			return
 		}
 		_ = c.writeSized(contentAlert, []byte{alertWarning, alertCloseNotify}, closeNotifyWire)
 	})
@@ -690,7 +692,7 @@ func (c *Conn) SetDeadline(t time.Time) error {
 // own reads run without it, bounded by startTimeout instead, and it reaches
 // the socket when the schedule ends.
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	if s := c.start; s != nil && !s.deadlinesApplied.Load() && s.setReadDeadline(t) {
+	if s := c.start; s != nil && !s.rdlApplied.Load() && s.setReadDeadline(t) {
 		return nil
 	}
 	return c.raw.SetReadDeadline(t)
@@ -701,7 +703,7 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 // what it queued must not fail on the caller's deadline after that Write has
 // already returned success.
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	if s := c.start; s != nil && !s.deadlinesApplied.Load() && s.setWriteDeadline(t) {
+	if s := c.start; s != nil && !s.wdlApplied.Load() && s.setWriteDeadline(t) {
 		return nil
 	}
 	return c.raw.SetWriteDeadline(t)

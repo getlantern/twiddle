@@ -160,20 +160,24 @@ type startShaping struct {
 	cond *sync.Cond
 	// running is true until the schedule ends, however it ends.
 	running bool
-	err     error
-	out     []byte // queued by Write
-	hs      []byte // the server's credential stream, sent ahead of out
-	in      []byte // application data received, not yet Read
+	// flushing is true while the schedule writes what it left queued.
+	flushing bool
+	err      error
+	out      []byte // queued by Write
+	hs       []byte // the server's credential stream, sent ahead of out
+	in       []byte // application data received, not yet Read
 	// rdl and wdl are the caller's deadlines, for Reads and Writes that wait
-	// on cond while the schedule runs. The schedule's own reads and writes run
-	// without them, and they reach the socket once it has ended and flushed
-	// what it left queued: rdlSet and wdlSet record that the caller set one,
-	// so a deadline cleared during the schedule is cleared on the socket too.
+	// on cond while the schedule runs. The schedule's own reads run without
+	// the read deadline, which reaches the socket once they end. Its writes of
+	// what Writes queued run without the write deadline, which reaches the
+	// socket once they are done: the watchdog bounds them instead. rdlSet and
+	// wdlSet record that the caller set one, so a deadline cleared during the
+	// schedule is cleared on the socket too.
 	rdl, wdl       time.Time
 	rdlSet, wdlSet bool
-	// deadlinesApplied is set once the caller's deadlines go straight to the
-	// socket. Written under mu.
-	deadlinesApplied atomic.Bool
+	// rdlApplied and wdlApplied are set once the caller's read and write
+	// deadlines go straight to the socket. Written under mu.
+	rdlApplied, wdlApplied atomic.Bool
 
 	// handedOut is set once the connection's user can Write: at once on the
 	// server, and on the client once Client returns. Until then a turn has
@@ -229,26 +233,50 @@ func (c *Conn) runStart(s *startShaping) {
 		c.raw.Close()
 	})
 	err := c.runStartSchedule(s)
-	watchdog.Stop()
+	if !watchdog.Stop() {
+		s.timedOut.Store(true)
+	}
 
 	s.order.Lock()
 	defer s.order.Unlock()
 	s.mu.Lock()
 	pending, hs := s.out, s.hs
 	s.out, s.hs = nil, nil
+	s.flushing = len(pending) > 0 || len(hs) > 0
 	s.running = false
 	if err != nil {
 		s.err = err
 	}
+	// The schedule reads no more, so the caller's read deadline holds now.
+	if s.rdlSet {
+		c.raw.SetReadDeadline(s.rdl)
+	}
+	s.rdlApplied.Store(true)
 	s.cond.Broadcast()
 	s.mu.Unlock()
+	if s.flushing {
+		// A peer that stops reading would otherwise hold the flush, and Close
+		// behind it, with no deadline at all. Measured from here rather than
+		// the schedule's start, so a slow peer that is still reading is not
+		// cut off.
+		c.raw.SetWriteDeadline(time.Now().Add(s.timeout))
+	}
 	if err == nil && len(hs) > 0 {
 		err = c.writeHandshake(hs)
 	}
 	if err == nil && len(pending) > 0 {
 		_, err = c.writeRecords(gather{cur: pending, n: len(pending)})
 	}
-	s.applyDeadlines(c)
+	s.mu.Lock()
+	if s.flushing && !s.wdlSet {
+		c.raw.SetWriteDeadline(time.Time{})
+	}
+	s.flushing = false
+	if s.wdlSet {
+		c.raw.SetWriteDeadline(s.wdl)
+	}
+	s.wdlApplied.Store(true)
+	s.mu.Unlock()
 	if s.timedOut.Load() {
 		// Closing the socket is how the watchdog ends the schedule, and the
 		// error that leaves behind would hide why.
@@ -264,21 +292,6 @@ func (c *Conn) runStart(s *startShaping) {
 		return
 	}
 	s.flushed.Store(true)
-}
-
-// applyDeadlines puts the deadlines the caller set during the schedule on the
-// socket, and from then on SetReadDeadline and SetWriteDeadline set them
-// there directly.
-func (s *startShaping) applyDeadlines(c *Conn) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.rdlSet {
-		c.raw.SetReadDeadline(s.rdl)
-	}
-	if s.wdlSet {
-		c.raw.SetWriteDeadline(s.wdl)
-	}
-	s.deadlinesApplied.Store(true)
 }
 
 func (c *Conn) runStartSchedule(s *startShaping) error {
@@ -416,12 +429,12 @@ func (s *startShaping) waitLocked(deadline time.Time) bool {
 	return !expired || time.Now().Before(deadline)
 }
 
-// setReadDeadline records t until applyDeadlines, and reports false once it
-// has run, for the caller to set t on the socket instead.
+// setReadDeadline records t while the schedule reads, and reports false once
+// it has stopped, for the caller to set t on the socket instead.
 func (s *startShaping) setReadDeadline(t time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.deadlinesApplied.Load() {
+	if s.rdlApplied.Load() {
 		return false
 	}
 	s.rdl, s.rdlSet = t, true
@@ -429,11 +442,12 @@ func (s *startShaping) setReadDeadline(t time.Time) bool {
 	return true
 }
 
-// setWriteDeadline is setReadDeadline for writes.
+// setWriteDeadline is setReadDeadline for writes, which the schedule makes
+// until it has flushed what it left queued.
 func (s *startShaping) setWriteDeadline(t time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.deadlinesApplied.Load() {
+	if s.wdlApplied.Load() {
 		return false
 	}
 	s.wdl, s.wdlSet = t, true
@@ -443,13 +457,22 @@ func (s *startShaping) setWriteDeadline(t time.Time) bool {
 
 // awaitDelivery waits, at most startCloseWait, for the schedule to deliver
 // what Writes queued during it, so that closing straight after a Write does
-// not discard it.
-func (s *startShaping) awaitDelivery() {
+// not discard it. With nothing queued it returns at once, so a peer cannot
+// stall Close by holding the schedule. It reports false if it gave up.
+func (s *startShaping) awaitDelivery() bool {
+	s.mu.Lock()
+	queued := len(s.out) > 0 || s.flushing
+	s.mu.Unlock()
+	if !queued {
+		return true
+	}
 	t := time.NewTimer(startCloseWait)
 	defer t.Stop()
 	select {
 	case <-s.done:
+		return true
 	case <-t.C:
+		return false
 	}
 }
 

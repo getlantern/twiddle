@@ -100,7 +100,11 @@ that draws differently needs a new type.
   waiting `startGrace`, since nothing can have been written yet.
 - `Close` during the schedule waits, at most `startCloseWait` (5 s), for it
   to deliver what Writes queued, so a write followed by a close is not lost.
-  A live peer finishes the schedule within a few round trips.
-- Deadlines set during the schedule are held and reach the socket when it
-  ends, because the schedule's own reads and writes of queued data must not
-  fail on a deadline the caller set after its Write had already succeeded.
+  With nothing queued it does not wait, and if the peer has not taken the
+  data by then it closes the socket without close_notify, so a peer cannot
+  hold `Close`.
+- Deadlines set during the schedule are held. The read deadline reaches the
+  socket when the schedule stops reading. The write deadline reaches it once
+  the data the schedule left queued is written, since that data's Writes
+  have already returned success. That write has its own bound of
+  `startTimeout` from when it starts.

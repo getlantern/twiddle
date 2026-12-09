@@ -514,3 +514,109 @@ func TestStartShapingClientDoesNotWaitOutTheGraceBeforeReturning(t *testing.T) {
 		t.Fatalf("Client took %v: it waited for writes no caller could have made", d)
 	}
 }
+
+// stallingConn blocks every Write after the first few, like a client that
+// completes the opening and then stops.
+type stallingConn struct {
+	net.Conn
+	writes, allow int
+	stop          chan struct{}
+}
+
+func (c *stallingConn) Write(p []byte) (int, error) {
+	if c.writes++; c.writes > c.allow {
+		<-c.stop
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+// stalledServer returns a server whose client stalls right after the
+// opening, so its schedule waits on the client's first record.
+func stalledServer(t *testing.T) *Conn {
+	t.Helper()
+	model := fixedModel{100, -200, 100, -200}
+	cover := mustCover(t, "www.cloudflare.com")
+	k := ticketKey(t)
+	cred, err := k.Issue(7, cover.TicketLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ClientHello, ChangeCipherSpec and Finished, then nothing.
+	stall := &stallingConn{Conn: raw, allow: 3, stop: make(chan struct{})}
+	clientDone := make(chan struct{})
+	// The client reads package variables that later tests change, so it must
+	// have returned before this test ends.
+	t.Cleanup(func() { close(stall.stop); raw.Close(); <-clientDone })
+	hellos := pool(t)
+	go func() {
+		defer close(clientDone)
+		Client(stall, ClientConfig{Pool: hellos, Cover: cover, Credential: cred, StartShaping: model})
+	}()
+	c, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	sc, err := Server(c, ServerConfig{TicketKey: k, Cover: cover, MaxAge: time.Hour,
+		Replay: NewReplayCache(16, time.Hour), StartShaping: model})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sc
+}
+
+func TestStartShapingCloseWithNothingQueuedDoesNotWaitForAStalledPeer(t *testing.T) {
+	sc := stalledServer(t)
+	start := time.Now()
+	sc.Close()
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("Close took %v with nothing queued", d)
+	}
+}
+
+func TestStartShapingCloseGivesUpOnAStalledPeer(t *testing.T) {
+	defer func(d time.Duration) { startCloseWait = d }(startCloseWait)
+	startCloseWait = 200 * time.Millisecond
+	sc := stalledServer(t)
+	if _, err := sc.Write([]byte("queued")); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	sc.Close()
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Close took %v against a stalled peer", d)
+	}
+}
+
+func TestStartShapingCloseDoesNotHangBehindABlockedFlush(t *testing.T) {
+	slowSchedule(t)
+	defer func(d time.Duration) { startCloseWait = d }(startCloseWait)
+	startCloseWait = 200 * time.Millisecond
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	// More than the socket buffers hold, queued during the schedule, for a
+	// client that never reads it: the flush blocks once the schedule ends.
+	if _, err := e.server.Write(make([]byte, 32<<20)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(700 * time.Millisecond)
+	done := make(chan struct{})
+	go func() { e.server.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung behind a flush the peer is not reading")
+	}
+}
