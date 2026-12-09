@@ -92,10 +92,18 @@ func TestWriteBuffersCoalescesUnderContention(t *testing.T) {
 	}
 
 	want := writes(t, func(c *Conn) {
-		c.Write(first)
-		c.Write(append(append([]byte(nil), head...), body...))
+		for _, b := range [][]byte{first, bytes.Join([][]byte{head, body}, nil)} {
+			if _, err := c.Write(b); err != nil {
+				t.Fatal(err)
+			}
+		}
 	})
-	if got := gate.wire(); !bytes.Equal(got, bytes.Join(want, nil)) {
-		t.Fatal("queued buffers did not go out as one Write of them would")
+	if len(gate.records) != len(want) {
+		t.Fatalf("%d socket writes, want %d", len(gate.records), len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(gate.records[i], want[i]) {
+			t.Fatalf("socket write %d differs: queued buffers did not go out as one Write of them would", i)
+		}
 	}
 }

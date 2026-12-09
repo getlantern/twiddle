@@ -494,7 +494,7 @@ func (c *Conn) consumeRecord() (typ byte, payload []byte, err error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	return c.openRecord(make([]byte, n))
+	return c.openRecord(c.recvHdr[:], make([]byte, n))
 }
 
 // readPlainRecord reads one unencrypted record, header included, through the
@@ -518,15 +518,15 @@ func (c *Conn) readHeader() (int, error) {
 	return n, nil
 }
 
-// openRecord reads the body of the record whose header readHeader just read
-// into buf, which must be exactly its length, and decrypts it in place. The
-// payload aliases buf. The caller must hold rmu.
-func (c *Conn) openRecord(buf []byte) (byte, []byte, error) {
+// openRecord reads the body of the record whose header is hdr into buf, which
+// must be exactly its length, and decrypts it in place. The payload aliases
+// buf. The caller must hold rmu.
+func (c *Conn) openRecord(hdr, buf []byte) (byte, []byte, error) {
 	if _, err := io.ReadFull(c.r, buf); err != nil {
 		return 0, nil, err
 	}
 	c.recvNonce = nonceFor(c.recvIV, c.recvSeq)
-	inner, err := c.recv.Open(buf[:0], c.recvNonce[:], buf, c.recvHdr[:])
+	inner, err := c.recv.Open(buf[:0], c.recvNonce[:], buf, hdr)
 	if err != nil {
 		return 0, nil, errors.New("twiddle: record failed to decrypt")
 	}
@@ -569,7 +569,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 			bp = recordPool.Get().(*[]byte)
 			buf = *bp
 		}
-		typ, payload, err := c.openRecord(buf[:n])
+		typ, payload, err := c.openRecord(c.recvHdr[:], buf[:n])
 		if err != nil {
 			c.rerr = err
 			c.release(bp)
