@@ -213,6 +213,9 @@ type Conn struct {
 	// records must reach the wire in that order, because the peer decrypts
 	// against its own monotonic counter.
 	wireMu sync.Mutex
+	// sendNonce is the nonce of the record being sealed, kept here rather
+	// than on the stack for the reason recvNonce is. Guarded by wireMu.
+	sendNonce [12]byte
 	// afterMax records whether the last record sent was a max-size one from
 	// flush, so the next flush's first record is shaped as the tail of that
 	// run. It has no timer: see "The record after a max run" in
@@ -228,7 +231,13 @@ type Conn struct {
 	recv    cipher.AEAD
 	recvIV  [12]byte
 	recvSeq uint64
-	pending []byte
+	// recvHdr and recvNonce are the header and nonce of the record being
+	// opened. They live here, not on the stack, because the AEAD and the
+	// reader are interfaces: a slice of a local array passed to either
+	// escapes, and would cost an allocation per record. Guarded by rmu.
+	recvHdr   [recordHeaderLen]byte
+	recvNonce [12]byte
+	pending   []byte
 	// pendingBuf is the pooled record pending points into, returned to the
 	// pool once pending drains.
 	pendingBuf *[]byte
@@ -295,6 +304,26 @@ func nonceFor(iv [12]byte, seq uint64) [12]byte {
 // A consequence: an error caused by bytes merged into someone else's flush is
 // reported to a later Write, as with any buffered writer.
 func (c *Conn) Write(b []byte) (int, error) {
+	return c.write(gather{cur: b, n: len(b)})
+}
+
+// WriteBuffers writes bufs as one Write of their concatenation would: the same
+// records, padding and socket writes, with the same coalescing. It saves the
+// caller joining them first. Each record's payload is gathered straight from
+// bufs into the buffer it is sealed in, so a framing header written with its
+// body costs no copy beyond the one sealing makes anyway.
+//
+// It returns the total length of bufs on success.
+func (c *Conn) WriteBuffers(bufs ...[]byte) (int, error) {
+	g := gather{rest: bufs}
+	for _, b := range bufs {
+		g.n += len(b)
+	}
+	return c.write(g)
+}
+
+func (c *Conn) write(src gather) (int, error) {
+	total := src.n
 	c.wmu.Lock()
 	if c.werr != nil {
 		err := c.werr
@@ -302,18 +331,18 @@ func (c *Conn) Write(b []byte) (int, error) {
 		return 0, err
 	}
 	if c.flushing {
-		c.wbuf = append(c.wbuf, b...)
+		c.wbuf = src.appendTo(c.wbuf)
 		c.wmu.Unlock()
-		return len(b), nil
+		return total, nil
 	}
 	c.flushing = true
-	// Nobody else is flushing, so wbuf is empty and b can be sealed where it
-	// lies: the caller's slice is only read, and only until this call returns.
-	data := b
+	// Nobody else is flushing, so wbuf is empty and src can be sealed where it
+	// lies: the caller's slices are only read, and only until this call returns.
+	data := src
 	var spare []byte
-	for len(data) > 0 {
+	for data.n > 0 {
 		c.wmu.Unlock()
-		err := c.flush(data)
+		err := c.flush(&data)
 		c.wmu.Lock()
 		if err != nil {
 			c.flushing = false
@@ -326,7 +355,8 @@ func (c *Conn) Write(b []byte) (int, error) {
 		}
 		// Whatever arrived during that flush goes out next. The two buffers
 		// trade places so a contended connection stops allocating.
-		data, c.wbuf, spare = c.wbuf, spare, c.wbuf
+		data = gather{cur: c.wbuf, n: len(c.wbuf)}
+		c.wbuf, spare = spare, c.wbuf
 	}
 	// Both are empty now. Keep whichever has room, or the next contended Write
 	// allocates afresh.
@@ -335,26 +365,54 @@ func (c *Conn) Write(b []byte) (int, error) {
 	}
 	c.flushing = false
 	c.wmu.Unlock()
-	return len(b), nil
+	return total, nil
+}
+
+// gather reads a payload that may span several slices: cur first, then each
+// of rest in turn. n is how many bytes are left in all of them.
+type gather struct {
+	cur  []byte
+	rest [][]byte
+	n    int
+}
+
+// read fills dst from the front of g and advances past it. dst must be no
+// longer than g.n.
+func (g *gather) read(dst []byte) {
+	for len(dst) > 0 {
+		for len(g.cur) == 0 {
+			g.cur, g.rest = g.rest[0], g.rest[1:]
+		}
+		k := copy(dst, g.cur)
+		dst, g.cur, g.n = dst[k:], g.cur[k:], g.n-k
+	}
+}
+
+// appendTo appends what is left of g to b, leaving g unchanged.
+func (g gather) appendTo(b []byte) []byte {
+	b = append(b, g.cur...)
+	for _, r := range g.rest {
+		b = append(b, r...)
+	}
+	return b
 }
 
 // flush segments data through the shaper, seals every resulting record into
 // one buffer, and writes it with as few socket writes as writeBatch allows.
-func (c *Conn) flush(data []byte) error {
+func (c *Conn) flush(data *gather) error {
 	c.wireMu.Lock()
 	defer c.wireMu.Unlock()
 	bp := sealPool.Get().(*[]byte)
 	out := (*bp)[:0]
 	defer func() { *bp = out[:0]; sealPool.Put(bp) }()
-	for len(data) > 0 {
-		take, padTo := nextRecord(c.shaper, len(data), c.afterMax)
-		if take <= 0 || take > len(data) {
-			take = len(data)
+	for data.n > 0 {
+		take, padTo := nextRecord(c.shaper, data.n, c.afterMax)
+		if take <= 0 || take > data.n {
+			take = data.n
 		}
-		out = c.appendRecord(out, contentAppData, data[:take], padTo)
-		data = data[take:]
+		out = c.appendRecord(out, contentAppData, data, take, padTo)
 		c.afterMax = innerLen(take, padTo) == maxInner
-		if len(out) >= writeBatch || len(data) == 0 {
+		if len(out) >= writeBatch || data.n == 0 {
 			if _, err := c.raw.Write(out); err != nil {
 				return err
 			}
@@ -373,11 +431,12 @@ func innerLen(take, padTo int) int {
 	return take + 1
 }
 
-// appendRecord seals one record onto out and advances the send sequence. The
-// caller must hold wireMu, and must put the records on the wire in the order
-// they were appended: the sequence number IS the nonce the peer expects next.
-func (c *Conn) appendRecord(out []byte, typ byte, payload []byte, padTo int) []byte {
-	innerLen := innerLen(len(payload), padTo)
+// appendRecord seals the next take bytes of payload onto out as one record and
+// advances the send sequence. The caller must hold wireMu, and must put the
+// records on the wire in the order they were appended: the sequence number IS
+// the nonce the peer expects next.
+func (c *Conn) appendRecord(out []byte, typ byte, payload *gather, take, padTo int) []byte {
+	innerLen := innerLen(take, padTo)
 	overhead := c.send.Overhead()
 	start := len(out)
 	out = slices.Grow(out, recordHeaderLen+innerLen+overhead)
@@ -386,11 +445,11 @@ func (c *Conn) appendRecord(out []byte, typ byte, payload []byte, padTo int) []b
 	hdr[0], hdr[1], hdr[2] = contentAppData, 0x03, 0x03
 	binary.BigEndian.PutUint16(hdr[3:5], uint16(innerLen+overhead))
 	inner := out[start+recordHeaderLen:]
-	copy(inner, payload)
-	inner[len(payload)] = typ
-	clear(inner[len(payload)+1:])
-	nonce := nonceFor(c.sendIV, c.sendSeq)
-	c.send.Seal(inner[:0], nonce[:], inner, hdr)
+	payload.read(inner[:take])
+	inner[take] = typ
+	clear(inner[take+1:])
+	c.sendNonce = nonceFor(c.sendIV, c.sendSeq)
+	c.send.Seal(inner[:0], c.sendNonce[:], inner, hdr)
 	c.sendSeq++
 	return out[:start+recordHeaderLen+innerLen+overhead]
 }
@@ -400,7 +459,8 @@ func (c *Conn) writeRecord(typ byte, payload []byte, padTo int) error {
 	defer c.wireMu.Unlock()
 	c.afterMax = false
 	bp := sealPool.Get().(*[]byte)
-	out := c.appendRecord((*bp)[:0], typ, payload, padTo)
+	g := gather{cur: payload, n: len(payload)}
+	out := c.appendRecord((*bp)[:0], typ, &g, len(payload), padTo)
 	_, err := c.raw.Write(out)
 	*bp = out[:0]
 	sealPool.Put(bp)
@@ -430,11 +490,11 @@ func (c *Conn) writeSized(typ byte, payload []byte, wireLen int) error {
 func (c *Conn) consumeRecord() (typ byte, payload []byte, err error) {
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
-	n, hdr, err := c.readHeader()
+	n, err := c.readHeader()
 	if err != nil {
 		return 0, nil, err
 	}
-	return c.openRecord(hdr, make([]byte, n))
+	return c.openRecord(c.recvHdr[:], make([]byte, n))
 }
 
 // readPlainRecord reads one unencrypted record, header included, through the
@@ -445,26 +505,28 @@ func (c *Conn) readPlainRecord() ([]byte, error) {
 	return readRecord(c.r)
 }
 
-func (c *Conn) readHeader() (int, [recordHeaderLen]byte, error) {
-	var hdr [recordHeaderLen]byte
-	if _, err := io.ReadFull(c.r, hdr[:]); err != nil {
-		return 0, hdr, err
+// readHeader reads the next record's header into c.recvHdr and returns the
+// length of the record body. The caller must hold rmu.
+func (c *Conn) readHeader() (int, error) {
+	if _, err := io.ReadFull(c.r, c.recvHdr[:]); err != nil {
+		return 0, err
 	}
-	n := int(binary.BigEndian.Uint16(hdr[3:5]))
+	n := int(binary.BigEndian.Uint16(c.recvHdr[3:5]))
 	if n > maxCiphertext || n < c.recv.Overhead() {
-		return 0, hdr, fmt.Errorf("twiddle: implausible record length %d", n)
+		return 0, fmt.Errorf("twiddle: implausible record length %d", n)
 	}
-	return n, hdr, nil
+	return n, nil
 }
 
-// openRecord reads the record body into buf, which must be exactly its
-// length, and decrypts it in place. The payload aliases buf.
-func (c *Conn) openRecord(hdr [recordHeaderLen]byte, buf []byte) (byte, []byte, error) {
+// openRecord reads the body of the record whose header is hdr into buf, which
+// must be exactly its length, and decrypts it in place. The payload aliases
+// buf. The caller must hold rmu.
+func (c *Conn) openRecord(hdr, buf []byte) (byte, []byte, error) {
 	if _, err := io.ReadFull(c.r, buf); err != nil {
 		return 0, nil, err
 	}
-	nonce := nonceFor(c.recvIV, c.recvSeq)
-	inner, err := c.recv.Open(buf[:0], nonce[:], buf, hdr[:])
+	c.recvNonce = nonceFor(c.recvIV, c.recvSeq)
+	inner, err := c.recv.Open(buf[:0], c.recvNonce[:], buf, hdr)
 	if err != nil {
 		return 0, nil, errors.New("twiddle: record failed to decrypt")
 	}
@@ -496,7 +558,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 		if len(b) == 0 {
 			return 0, nil
 		}
-		n, hdr, err := c.readHeader()
+		n, err := c.readHeader()
 		if err != nil {
 			c.rerr = err
 			return 0, err
@@ -507,7 +569,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 			bp = recordPool.Get().(*[]byte)
 			buf = *bp
 		}
-		typ, payload, err := c.openRecord(hdr, buf[:n])
+		typ, payload, err := c.openRecord(c.recvHdr[:], buf[:n])
 		if err != nil {
 			c.rerr = err
 			c.release(bp)
