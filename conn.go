@@ -663,8 +663,14 @@ func (c *Conn) release(bp *[]byte) {
 // Best-effort: if the peer is already gone the write fails, and that is not a
 // reason to fail Close. Once only, because Close may be called twice and a
 // second alert would itself be the anomaly.
+//
+// During the start-shaping schedule Close first waits, at most
+// startCloseWait, for the schedule to deliver what Writes queued.
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
+		if s := c.start; s != nil {
+			s.awaitDelivery()
+		}
 		_ = c.writeSized(contentAlert, []byte{alertWarning, alertCloseNotify}, closeNotifyWire)
 	})
 	return c.raw.Close()
@@ -684,15 +690,19 @@ func (c *Conn) SetDeadline(t time.Time) error {
 // own reads run without it, bounded by startTimeout instead, and it reaches
 // the socket when the schedule ends.
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	if s := c.start; s != nil && !s.over.Load() && s.setReadDeadline(t) {
+	if s := c.start; s != nil && !s.deadlinesApplied.Load() && s.setReadDeadline(t) {
 		return nil
 	}
 	return c.raw.SetReadDeadline(t)
 }
 
+// SetWriteDeadline applies to Write, and is deferred like SetReadDeadline: a
+// Write during the schedule only queues, and the schedule's own writes of
+// what it queued must not fail on the caller's deadline after that Write has
+// already returned success.
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	if s := c.start; s != nil && !s.over.Load() {
-		s.setWriteDeadline(t)
+	if s := c.start; s != nil && !s.deadlinesApplied.Load() && s.setWriteDeadline(t) {
+		return nil
 	}
 	return c.raw.SetWriteDeadline(t)
 }

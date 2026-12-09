@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -358,8 +359,8 @@ func TestStartShapingFailsWhenThePeerStops(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Fatal("client opened")
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("client returned %v, want the schedule's timeout", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("client hung on a stalled schedule")
@@ -385,5 +386,131 @@ func TestStartShapingCloseDuringTheScheduleDoesNotHang(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close, Read or Write hung during the schedule")
+	}
+}
+
+// slowSchedule makes the schedule outlast a short deadline: every turn that
+// finds nothing queued waits startGrace.
+func slowSchedule(t *testing.T) {
+	t.Helper()
+	g := startGrace
+	startGrace = 50 * time.Millisecond
+	t.Cleanup(func() { startGrace = g })
+}
+
+var longModel = fixedModel{100, -200, 100, -200, 100, -200, 100, -200, 100, -200}
+
+func TestStartShapingWriteDeadlineDoesNotFailQueuedWrites(t *testing.T) {
+	slowSchedule(t)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	// Left in place, as code that sets a deadline per Write does.
+	e.client.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+	if _, err := e.client.Write([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	e.server.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got := make([]byte, 1)
+	if _, err := io.ReadFull(e.server, got); err != nil || got[0] != 'a' {
+		t.Fatalf("server read %q, %v", got, err)
+	}
+	waitStart(t, e.client)
+	// Once the schedule has ended, the deadline is the socket's.
+	if _, err := e.client.Write([]byte("b")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("write after the deadline returned %v", err)
+	}
+}
+
+func TestStartShapingClearingADeadlineReachesTheSocket(t *testing.T) {
+	slowSchedule(t)
+	cover := mustCover(t, "www.cloudflare.com")
+	k := ticketKey(t)
+	cred, err := k.Issue(7, cover.TicketLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	srv := make(chan *Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			srv <- nil
+			return
+		}
+		// A deadline for the opening, cleared through the Conn once it is
+		// handed out, while the schedule still runs.
+		c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		sc, err := Server(c, ServerConfig{TicketKey: k, Cover: cover, MaxAge: time.Hour,
+			Replay: NewReplayCache(16, time.Hour), StartShaping: longModel})
+		if err != nil {
+			c.Close()
+			srv <- nil
+			return
+		}
+		sc.SetDeadline(time.Time{})
+		srv <- sc
+	}()
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	cc, _, err := Client(raw, ClientConfig{Pool: pool(t), Cover: cover, Credential: cred, StartShaping: longModel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := <-srv
+	if sc == nil {
+		t.Fatal("server failed")
+	}
+	defer sc.Close()
+	time.Sleep(600 * time.Millisecond)
+	if _, err := cc.Write([]byte("late")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(sc, got); err != nil {
+		t.Fatalf("read after the cleared deadline: %v", err)
+	}
+}
+
+func TestStartShapingCloseDeliversWhatWasWritten(t *testing.T) {
+	slowSchedule(t)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	if _, err := e.server.Write([]byte("hello world")); err != nil {
+		t.Fatal(err)
+	}
+	e.server.Close()
+	e.client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got, err := io.ReadAll(e.client)
+	if string(got) != "hello world" {
+		t.Fatalf("client read %q, %v", got, err)
+	}
+}
+
+func TestStartShapingClientDoesNotWaitOutTheGraceBeforeReturning(t *testing.T) {
+	g := startGrace
+	startGrace = 200 * time.Millisecond
+	t.Cleanup(func() { startGrace = g })
+	// The credential needs the server's second turn, after the client's
+	// second record, which nothing can have been queued for yet.
+	model := fixedModel{100, -200, 100, -1000}
+	start := time.Now()
+	e, err := startPair(t, model, model)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	if d := time.Since(start); d > 150*time.Millisecond {
+		t.Fatalf("Client took %v: it waited for writes no caller could have made", d)
 	}
 }

@@ -244,12 +244,13 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 	var next *Credential
 	if cfg.StartShaping != nil {
 		conn.startSchedule(startPlan(cfg.StartShaping, sess.StartSeed), true, nil)
-		next, err = conn.start.credential()
-	} else {
-		next, err = readTickets(conn)
-	}
-	if err != nil {
-		conn.raw.Close()
+		if next, err = conn.start.credential(); err != nil {
+			// The schedule failed, and has closed raw: its goroutine was
+			// still using it.
+			return nil, nil, err
+		}
+		conn.start.handedOut.Store(true)
+	} else if next, err = readTickets(conn); err != nil {
 		return nil, nil, err
 	}
 	// Recorded only now, with the opening complete. A full handshake that

@@ -89,8 +89,18 @@ that draws differently needs a new type.
   server. That is the padding when nothing is queued; data riding the
   schedule replaces padding byte for byte.
 - Up to `startGrace` of delay per scheduled record that finds nothing queued.
-- `Client` returns once the credential arrives, which is when it returned
-  before.
-- `Close` during the schedule discards what Writes queued and the schedule had
-  not yet sent, which is what closing a yamux session does to its streams'
-  unsent data anyway.
+- `Client` returns once the credential has arrived, as before, so the
+  connection it returns always has its successor in hand: an outbound holding
+  a single ticket can never be left with none. The credential now rides the
+  server's scheduled records, though, and when those are small it needs more
+  than one server turn, each a round trip. Over 20,000 draws from samizdat's
+  model, 80.5% of connections returned with no extra round trip, 12.6% with
+  one, 4.3% with two and 2.6% with three or four: 0.27 on average. Before
+  `Client` returns, the client's turns send padding at once rather than
+  waiting `startGrace`, since nothing can have been written yet.
+- `Close` during the schedule waits, at most `startCloseWait` (5 s), for it
+  to deliver what Writes queued, so a write followed by a close is not lost.
+  A live peer finishes the schedule within a few round trips.
+- Deadlines set during the schedule are held and reach the socket when it
+  ends, because the schedule's own reads and writes of queued data must not
+  fail on a deadline the caller set after its Write had already succeeded.
