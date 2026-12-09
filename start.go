@@ -1,0 +1,523 @@
+package twiddle
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math/rand/v2"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Start shaping. Left alone, a connection's first records after the opening
+// are the same few sizes on nearly every connection: the credential rotation's
+// two records, then the mux's small stream-opening frames, each its own record.
+// Measured with CenKL's pipeline (Ortwein et al., IEEE S&P 2027), half of all
+// connections had the identical first ten packets after the handshake, and the
+// divergence from real TLS matched an unshaped Trojan proxy's. See
+// docs/start-shaping.md.
+//
+// With a StartModel, both ends instead exchange the first startPackets
+// packets on a schedule of sizes and directions drawn from a model of real
+// TLS, as samizdat does:
+//
+//   - Both ends seed the same sampler with Session.StartSeed, so they draw the
+//     same schedule without sending it. Its first packet is the client's.
+//   - A full-size packet (startMaxPacket) and the next packet from the same
+//     side are one record, which TCP cuts back into those packets, as when a
+//     real server writes a record larger than a packet. Every other packet is
+//     a record of its own.
+//   - On its turn a side sends one record of exactly the scheduled size,
+//     carrying what it has queued and padding. The server's first payload is
+//     the next credential, as handshake records, so rotation leaves no records
+//     of its own. With nothing queued, a side waits startGrace and then sends
+//     padding alone. On the peer's turn it reads one record and checks its
+//     size, so ends that drew different schedules fail at once.
+//   - After the schedule, what is queued goes out through the Shaper, and
+//     reads and writes pass straight through.
+//
+// Both ends must agree on using it, through their provisioned config: there is
+// no negotiation on the wire.
+
+// StartModel draws the sizes and directions of a connection's first packets
+// from a model of real TLS. samizdat's shapingmodel.Model, built from CenKL's
+// size-and-direction model, satisfies it.
+//
+// The model and the way it draws are part of the wire protocol: each end draws
+// from its own copy, so a change that alters the draws needs a new protocol
+// version.
+type StartModel interface {
+	// Schedule draws n signed packet sizes, positive for client to server,
+	// from rng. Sizes count the record header and are at most startMaxPacket.
+	// clientFirst asks for a first packet from the client.
+	Schedule(rng *rand.Rand, n int, clientFirst bool) []int
+}
+
+const (
+	startPackets = 10
+	// startMaxPacket is the IPv4 MSS for a 1,500-byte MTU with TCP timestamps,
+	// the largest packet the model draws.
+	startMaxPacket = 1448
+	// startRecordOverhead is the smallest record: header, content type and
+	// AES-GCM tag, with no payload.
+	startRecordOverhead = recordHeaderLen + 1 + 16
+	startMaxRecord      = recordHeaderLen + maxInner + 16
+	// startTries is how many schedules to draw before settling for one whose
+	// packets are brought within range.
+	startTries = 32
+	// startMaxQueued bounds what Writes may queue while the schedule runs.
+	startMaxQueued = 1 << 20
+)
+
+// startGrace is how long a side waits, on its turn, for something to send
+// before sending padding alone, so the first writes after the opening ride the
+// schedule rather than waiting for the side's next turn. A variable for tests.
+var startGrace = 5 * time.Millisecond
+
+// startTimeout bounds the whole schedule, so a peer that stops partway cannot
+// hold the connection. A variable for tests.
+var startTimeout = 30 * time.Second
+
+var errStartMismatch = errors.New("twiddle: start-shaping record does not match the schedule")
+
+// startPlan draws the schedule's packets from m and turns them into records.
+func startPlan(m StartModel, seed [32]byte) []int {
+	rng := rand.New(rand.NewChaCha8(seed))
+	var packets []int
+	for range startTries {
+		packets = m.Schedule(rng, startPackets, true)
+		if startFits(packets) {
+			return startRecords(packets)
+		}
+	}
+	// Rare: bring each packet within range, keeping its direction, and make
+	// the first the client's.
+	if len(packets) > 0 && packets[0] < 0 {
+		packets[0] = -packets[0]
+	}
+	for i, p := range packets {
+		size := min(max(abs(p), startRecordOverhead), startMaxPacket)
+		if p < 0 {
+			size = -size
+		}
+		packets[i] = size
+	}
+	return startRecords(packets)
+}
+
+func startFits(packets []int) bool {
+	if len(packets) == 0 || packets[0] <= 0 {
+		return false
+	}
+	for _, p := range packets {
+		if a := abs(p); a < startRecordOverhead || a > startMaxPacket {
+			return false
+		}
+	}
+	return true
+}
+
+// startRecords turns packets into records: a full-size packet and the next
+// packet from the same side are one record, and every other packet is a record
+// of its own.
+func startRecords(packets []int) []int {
+	var records []int
+	open := false // the last record ends in a full-size packet
+	for _, p := range packets {
+		if n := len(records); open && (p > 0) == (records[n-1] > 0) && abs(records[n-1])+abs(p) <= startMaxRecord {
+			records[n-1] += p
+		} else {
+			records = append(records, p)
+		}
+		open = abs(p) == startMaxPacket
+	}
+	return records
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
+}
+
+// startShaping is a connection's start-shaping schedule and what Read and
+// Write exchange with it while it runs.
+type startShaping struct {
+	records        []int
+	client         bool
+	grace, timeout time.Duration
+
+	mu   sync.Mutex
+	cond *sync.Cond
+	// running is true until the schedule ends, however it ends.
+	running bool
+	err     error
+	out     []byte // queued by Write
+	hs      []byte // the server's credential stream, sent ahead of out
+	in      []byte // application data received, not yet Read
+	// rdl and wdl are the caller's deadlines, for Reads and Writes that wait
+	// on cond while the schedule runs.
+	rdl, wdl time.Time
+
+	// hsIn, cred and credReady are the client's: the credential stream as it
+	// arrives, the credential parsed from it, and a channel closed once it is
+	// parsed or the schedule has failed. Only the schedule's goroutine touches
+	// hsIn and cred before credReady closes.
+	hsIn      []byte
+	cred      *Credential
+	credReady chan struct{}
+	credOnce  sync.Once
+
+	// order holds Writes made after the schedule behind the flush of what was
+	// queued during it.
+	order sync.Mutex
+	// over is set when the schedule ends, flushed once what it left queued is
+	// written, and readOver once a Read finds nothing left from it.
+	over, flushed, readOver atomic.Bool
+}
+
+// startSchedule starts running records on c. hs is the server's credential
+// stream. It must be called before c is handed out.
+func (c *Conn) startSchedule(records []int, client bool, hs []byte) {
+	s := &startShaping{
+		records:   records,
+		client:    client,
+		grace:     startGrace,
+		timeout:   startTimeout,
+		running:   true,
+		hs:        hs,
+		credReady: make(chan struct{}),
+	}
+	s.cond = sync.NewCond(&s.mu)
+	c.start = s
+	go c.runStart(s)
+}
+
+func (c *Conn) runStart(s *startShaping) {
+	// A peer that stops partway would leave the schedule blocked on the
+	// socket; closing it fails the schedule.
+	watchdog := time.AfterFunc(s.timeout, func() { c.raw.Close() })
+	err := c.runStartSchedule(s)
+	if !watchdog.Stop() && err == nil {
+		err = errors.New("twiddle: start-shaping schedule timed out")
+	}
+
+	s.order.Lock()
+	defer s.order.Unlock()
+	s.mu.Lock()
+	pending, hs := s.out, s.hs
+	s.out, s.hs = nil, nil
+	s.running = false
+	if err != nil {
+		s.err = err
+	} else if !s.rdl.IsZero() {
+		// The schedule's reads ran without the caller's read deadline.
+		c.raw.SetReadDeadline(s.rdl)
+	}
+	s.over.Store(true)
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	if err == nil && len(hs) > 0 {
+		err = c.writeHandshake(hs)
+	}
+	if err == nil && len(pending) > 0 {
+		_, err = c.writeRecords(gather{cur: pending, n: len(pending)})
+	}
+	if err != nil {
+		s.mu.Lock()
+		if s.err == nil {
+			s.err = err
+		}
+		s.cond.Broadcast()
+		s.mu.Unlock()
+		s.credOnce.Do(func() { close(s.credReady) })
+		c.raw.Close()
+		return
+	}
+	s.flushed.Store(true)
+}
+
+func (c *Conn) runStartSchedule(s *startShaping) error {
+	for _, size := range s.records {
+		padTo := abs(size) - recordHeaderLen - c.send.Overhead()
+		if (size > 0) == s.client {
+			typ, payload := s.next(padTo - 1)
+			if err := c.writeRecord(typ, payload, padTo); err != nil {
+				return err
+			}
+			continue
+		}
+		typ, payload, wire, err := c.consumeSizedRecord()
+		if err != nil {
+			return err
+		}
+		if typ == contentAlert {
+			return io.EOF
+		}
+		if wire != abs(size) {
+			return errStartMismatch
+		}
+		if err := s.received(typ, payload); err != nil {
+			return err
+		}
+	}
+	// The server sends what is left of the credential right after the
+	// schedule, ahead of any application data.
+	for s.client && s.cred == nil {
+		typ, payload, _, err := c.consumeSizedRecord()
+		if err != nil {
+			return err
+		}
+		if typ == contentAlert {
+			return io.EOF
+		}
+		if typ != contentHandshake {
+			return errMalformed
+		}
+		if err := s.received(typ, payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// next returns the content of this side's next scheduled record, at most
+// capacity bytes: the credential stream first, then what Writes queued.
+func (s *startShaping) next(capacity int) (byte, []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.hs) > 0 {
+		if capacity == 0 {
+			return contentAppData, nil
+		}
+		n := min(capacity, len(s.hs))
+		p := bytes.Clone(s.hs[:n])
+		s.hs = s.hs[n:]
+		return contentHandshake, p
+	}
+	if len(s.out) == 0 && s.err == nil {
+		deadline := time.Now().Add(s.grace)
+		for len(s.out) == 0 && s.err == nil && s.waitLocked(deadline) {
+		}
+	}
+	n := min(capacity, len(s.out))
+	p := bytes.Clone(s.out[:n])
+	s.out = s.out[n:]
+	s.cond.Broadcast()
+	return contentAppData, p
+}
+
+// received takes one record the peer sent during the schedule.
+func (s *startShaping) received(typ byte, payload []byte) error {
+	switch {
+	case typ == contentAppData:
+		if len(payload) > 0 {
+			s.mu.Lock()
+			s.in = append(s.in, payload...)
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		}
+		return nil
+	case typ == contentHandshake && s.client && s.cred == nil:
+		s.hsIn = append(s.hsIn, payload...)
+		cred, err := parseCredentialStream(s.hsIn)
+		if err != nil {
+			return err
+		}
+		if cred != nil {
+			s.cred = cred
+			s.credOnce.Do(func() { close(s.credReady) })
+		}
+		return nil
+	default:
+		return errMalformed
+	}
+}
+
+// credential waits for the server's credential, and returns it or why the
+// schedule failed first.
+func (s *startShaping) credential() (*Credential, error) {
+	<-s.credReady
+	if s.cred != nil {
+		return s.cred, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return nil, s.err
+	}
+	return nil, errMalformed
+}
+
+// waitLocked waits on cond until it is signalled or deadline passes, and
+// reports false once deadline has passed. s.mu must be held.
+func (s *startShaping) waitLocked(deadline time.Time) bool {
+	if deadline.IsZero() {
+		s.cond.Wait()
+		return true
+	}
+	d := time.Until(deadline)
+	if d <= 0 {
+		return false
+	}
+	expired := false
+	t := time.AfterFunc(d, func() {
+		s.mu.Lock()
+		expired = true
+		s.cond.Broadcast()
+		s.mu.Unlock()
+	})
+	s.cond.Wait()
+	t.Stop()
+	return !expired || time.Now().Before(deadline)
+}
+
+// setReadDeadline records t for Reads while the schedule runs, and reports
+// false if it has ended, for the caller to set it on the socket instead.
+func (s *startShaping) setReadDeadline(t time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rdl = t
+	s.cond.Broadcast()
+	return s.running
+}
+
+func (s *startShaping) setWriteDeadline(t time.Time) {
+	s.mu.Lock()
+	s.wdl = t
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+// writeDuringStart queues src while the schedule runs. Once it has ended, it
+// waits for what was queued to be written and then writes src.
+func (c *Conn) writeDuringStart(s *startShaping, src gather) (int, error) {
+	s.mu.Lock()
+	for s.running && len(s.out)+src.n > startMaxQueued && len(s.out) > 0 && s.err == nil {
+		if !s.waitLocked(s.wdl) {
+			s.mu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
+	}
+	if s.err != nil {
+		err := s.err
+		s.mu.Unlock()
+		return 0, err
+	}
+	if s.running {
+		if !s.wdl.IsZero() && !time.Now().Before(s.wdl) {
+			s.mu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
+		s.out = src.appendTo(s.out)
+		s.cond.Broadcast()
+		s.mu.Unlock()
+		return src.n, nil
+	}
+	s.mu.Unlock()
+	s.order.Lock()
+	s.order.Unlock()
+	if !s.flushed.Load() {
+		s.mu.Lock()
+		err := s.err
+		s.mu.Unlock()
+		return 0, err
+	}
+	return c.writeRecords(src)
+}
+
+// readDuringStart returns application data received during the schedule.
+// done is false once the schedule has ended with nothing left to return, for
+// the caller to read from the record layer.
+func (c *Conn) readDuringStart(s *startShaping, b []byte) (n int, err error, done bool) {
+	if len(b) == 0 {
+		return 0, nil, true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.in) == 0 && s.running && s.err == nil {
+		if !s.waitLocked(s.rdl) {
+			return 0, os.ErrDeadlineExceeded, true
+		}
+	}
+	if len(s.in) > 0 {
+		n = copy(b, s.in)
+		if s.in = s.in[n:]; len(s.in) == 0 {
+			s.in = nil
+		}
+		return n, nil, true
+	}
+	if s.err != nil {
+		return 0, s.err, true
+	}
+	s.readOver.Store(true)
+	return 0, nil, false
+}
+
+// writeHandshake writes b as handshake records shaped like any other data.
+func (c *Conn) writeHandshake(b []byte) error {
+	for len(b) > 0 {
+		take, padTo := nextRecord(c.shaper, len(b), false)
+		if take <= 0 || take > len(b) {
+			take = len(b)
+		}
+		if err := c.writeRecord(contentHandshake, b[:take], padTo); err != nil {
+			return err
+		}
+		b = b[take:]
+	}
+	return nil
+}
+
+// credentialStream is how a start-shaping server sends the next credential:
+// the two records writeTickets sends, as one stream that the schedule's
+// records carry.
+func credentialStream(next *Credential) []byte {
+	b := make([]byte, 0, 2+len(next.Ticket)+len(next.PSK)+2+len(next.FullTicket))
+	b = appendU16(b, uint16(len(next.Ticket)))
+	b = append(b, next.Ticket...)
+	b = append(b, next.PSK[:]...)
+	b = appendU16(b, uint16(len(next.FullTicket)))
+	return append(b, next.FullTicket...)
+}
+
+// maxStreamTicket bounds a ticket length read from the stream, so a corrupt
+// length fails rather than waiting for bytes that will never come.
+const maxStreamTicket = 1 << 10
+
+// parseCredentialStream returns the credential in b, or nil if b is not yet
+// complete. Like readTickets, it is exact: a stream with anything after the
+// credential is malformed.
+func parseCredentialStream(b []byte) (*Credential, error) {
+	if len(b) < 2 {
+		return nil, nil
+	}
+	tl := int(binary.BigEndian.Uint16(b))
+	if tl == 0 || tl > maxStreamTicket {
+		return nil, errMalformed
+	}
+	head := 2 + tl + 32
+	if len(b) < head+2 {
+		return nil, nil
+	}
+	fl := int(binary.BigEndian.Uint16(b[head:]))
+	if fl != FullTicketLen {
+		return nil, errMalformed
+	}
+	switch total := head + 2 + fl; {
+	case len(b) < total:
+		return nil, nil
+	case len(b) > total:
+		return nil, errMalformed
+	}
+	cred := &Credential{
+		Ticket:     bytes.Clone(b[2 : 2+tl]),
+		FullTicket: bytes.Clone(b[head+2:]),
+	}
+	copy(cred.PSK[:], b[2+tl:head])
+	return cred, nil
+}

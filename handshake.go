@@ -56,6 +56,10 @@ type ClientConfig struct {
 	// until one has been probed.
 	Contacts *ContactMemory
 	Shaper   Shaper
+	// StartShaping, when set, shapes the connection's first packets after the
+	// opening on a schedule drawn from it. The server must use the same model:
+	// see StartModel.
+	StartShaping StartModel
 }
 
 // ServerConfig is what an egress needs to accept one.
@@ -69,6 +73,9 @@ type ServerConfig struct {
 	// It must be shared by every Server call using this TicketKey.
 	Replay *ReplayCache
 	Shaper Shaper
+	// StartShaping is ClientConfig.StartShaping, and the client must use the
+	// same model.
+	StartShaping StartModel
 }
 
 // Client opens a twiddle connection over raw.
@@ -232,9 +239,17 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 
 	// NewSessionTicket arrives after both Finisheds, matching real TLS 1.3
 	// timing. Rotating inside the opening burst was how the credential padded
-	// that burst to the wrong size.
-	next, err := readTickets(conn)
+	// that burst to the wrong size. With start shaping, the schedule's records
+	// carry it instead.
+	var next *Credential
+	if cfg.StartShaping != nil {
+		conn.startSchedule(startPlan(cfg.StartShaping, sess.StartSeed), true, nil)
+		next, err = conn.start.credential()
+	} else {
+		next, err = readTickets(conn)
+	}
 	if err != nil {
+		conn.raw.Close()
 		return nil, nil, err
 	}
 	// Recorded only now, with the opening complete. A full handshake that
@@ -362,6 +377,10 @@ func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 	next, err := cfg.TicketKey.Issue(res.ClientID, cfg.Cover.TicketLen)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.StartShaping != nil {
+		conn.startSchedule(startPlan(cfg.StartShaping, sess.StartSeed), false, credentialStream(next))
+		return conn, nil
 	}
 	if err := writeTickets(conn, next); err != nil {
 		return nil, err

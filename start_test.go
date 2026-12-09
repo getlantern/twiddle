@@ -1,0 +1,389 @@
+package twiddle
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"io"
+	mrand "math/rand/v2"
+	"net"
+	"os"
+	"slices"
+	"testing"
+	"time"
+)
+
+// fixedModel draws the same packets every time.
+type fixedModel []int
+
+func (m fixedModel) Schedule(*mrand.Rand, int, bool) []int { return slices.Clone(m) }
+
+// randomModel draws from rng, so two ends agree only if they seed it alike.
+type randomModel struct{}
+
+func (randomModel) Schedule(rng *mrand.Rand, n int, clientFirst bool) []int {
+	p := make([]int, n)
+	for i := range p {
+		p[i] = startRecordOverhead + rng.IntN(startMaxPacket-startRecordOverhead+1)
+		if rng.IntN(2) == 0 && !(i == 0 && clientFirst) {
+			p[i] = -p[i]
+		}
+	}
+	return p
+}
+
+type startEnds struct {
+	client, server       *Conn
+	next, cred           *Credential
+	clientSpy, serverSpy *spyConn
+	key                  *TicketKey
+	serverErr            error
+}
+
+// startPair opens a connection whose ends use the given models.
+func startPair(t *testing.T, clientModel, serverModel StartModel) (*startEnds, error) {
+	t.Helper()
+	cover := mustCover(t, "www.cloudflare.com")
+	k := ticketKey(t)
+	cred, err := k.Issue(7, cover.TicketLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	type result struct {
+		conn *Conn
+		spy  *spyConn
+		err  error
+	}
+	srv := make(chan result, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			srv <- result{err: err}
+			return
+		}
+		spy := &spyConn{Conn: c}
+		sc, err := Server(spy, ServerConfig{
+			TicketKey: k, Cover: cover, MaxAge: time.Hour,
+			Replay: NewReplayCache(16, time.Hour), StartShaping: serverModel,
+		})
+		srv <- result{sc, spy, err}
+	}()
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &spyConn{Conn: raw}
+	cc, next, err := Client(spy, ClientConfig{
+		Pool: pool(t), Cover: cover, Credential: cred, StartShaping: clientModel,
+	})
+	r := <-srv
+	e := &startEnds{client: cc, server: r.conn, next: next, cred: cred,
+		clientSpy: spy, serverSpy: r.spy, key: k, serverErr: r.err}
+	t.Cleanup(func() {
+		raw.Close()
+		if r.conn != nil {
+			r.conn.Close()
+		}
+	})
+	return e, err
+}
+
+// scheduled returns the records each side sends in a schedule.
+func scheduled(records []int) (client, server []int) {
+	for _, r := range records {
+		if r > 0 {
+			client = append(client, r)
+		} else {
+			server = append(server, -r)
+		}
+	}
+	return client, server
+}
+
+// waitStart waits for both ends' schedules to end.
+func waitStart(t *testing.T, conns ...*Conn) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for _, c := range conns {
+		for !c.start.flushed.Load() {
+			if time.Now().After(deadline) {
+				t.Fatal("start-shaping schedule did not end")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+func TestStartShapingSendsTheScheduleAndRotatesTheCredential(t *testing.T) {
+	model := fixedModel{517, -1448, -1448, -300, 120, 90, -1448, -60, 80, -1200}
+	e, err := startPair(t, model, model)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	waitStart(t, e.client, e.server)
+
+	records := startRecords(model)
+	// The two max-size packets and the 300 after them are one record, as are
+	// the max-size packet and the 60 after it.
+	if want := []int{517, -3196, 120, 90, -1508, 80, -1200}; !slices.Equal(records, want) {
+		t.Fatalf("records %v, want %v", records, want)
+	}
+	wantClient, wantServer := scheduled(records)
+	cw := e.clientSpy.snapshot()
+	// ClientHello, CCS and Finished come first.
+	if got := cw[3:]; !slices.Equal(got, wantClient) {
+		t.Errorf("client records after the opening %v, want %v", got, wantClient)
+	}
+	sw := e.serverSpy.snapshot()
+	after := 2 + len(mustCover(t, "www.cloudflare.com").ResumedRemainder)
+	if got := sw[after:]; !slices.Equal(got, wantServer) {
+		t.Errorf("server records after the opening %v, want %v", got, wantServer)
+	}
+	if slices.Contains(sw[after:], sessionTicketWire) {
+		t.Errorf("server sent a %d-byte ticket record: %v", sessionTicketWire, sw[after:])
+	}
+
+	if e.next == nil || bytes.Equal(e.next.Ticket, e.cred.Ticket) {
+		t.Fatal("no fresh credential")
+	}
+	if _, _, _, err := e.key.Open(e.next.Ticket); err != nil {
+		t.Fatalf("rotated ticket does not open: %v", err)
+	}
+	if _, _, _, err := e.key.Open(e.next.FullTicket); err != nil {
+		t.Fatalf("rotated full ticket does not open: %v", err)
+	}
+}
+
+func TestStartShapingCarriesDataBothWays(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		model StartModel
+	}{
+		{"fixed", fixedModel{517, -1448, -1448, -300, 120, 90, -1448, -60, 80, -1200}},
+		{"random", randomModel{}},
+		// Server records too small for the credential, which then follows
+		// the schedule.
+		{"tiny", fixedModel{30, -22, -23, 40, -25, 22, -30, 24, -22, -22}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, err := startPair(t, tc.model, tc.model)
+			if err != nil || e.serverErr != nil {
+				t.Fatalf("client %v, server %v", err, e.serverErr)
+			}
+			if _, _, _, err := e.key.Open(e.next.Ticket); err != nil {
+				t.Fatalf("rotated ticket does not open: %v", err)
+			}
+			up := make([]byte, 200_000)
+			down := make([]byte, 300_000)
+			rand.Read(up)
+			rand.Read(down)
+			// Written straight away, so the first bytes ride the schedule and
+			// the rest queue behind it.
+			go func() {
+				e.client.Write(up[:10])
+				e.client.Write(up[10:])
+			}()
+			go func() {
+				e.server.WriteBuffers(down[:5], down[5:])
+			}()
+			gotUp := make([]byte, len(up))
+			if _, err := io.ReadFull(e.server, gotUp); err != nil {
+				t.Fatalf("server read: %v", err)
+			}
+			gotDown := make([]byte, len(down))
+			if _, err := io.ReadFull(e.client, gotDown); err != nil {
+				t.Fatalf("client read: %v", err)
+			}
+			if !bytes.Equal(gotUp, up) || !bytes.Equal(gotDown, down) {
+				t.Fatal("data corrupted")
+			}
+		})
+	}
+}
+
+func TestStartShapingEndsThatDrewDifferentSchedulesFail(t *testing.T) {
+	e, err := startPair(t, fixedModel{100, -200, 300}, fixedModel{100, -201, 300})
+	if err == nil {
+		t.Fatal("client opened against a server that drew another schedule")
+	}
+	if e.serverErr != nil {
+		return
+	}
+	// The server finds out on its next read.
+	e.server.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := e.server.Read(make([]byte, 1)); err == nil {
+		t.Fatal("server read succeeded after a mismatched schedule")
+	}
+}
+
+func TestStartShapingClientWithAServerThatDoesNotFails(t *testing.T) {
+	_, err := startPair(t, fixedModel{100, -200, 300}, nil)
+	if err == nil {
+		t.Fatal("a start-shaping client opened against a server without it")
+	}
+}
+
+func TestStartShapingSchedulesDependOnTheSession(t *testing.T) {
+	var seen [][]int
+	for range 3 {
+		e, err := startPair(t, randomModel{}, randomModel{})
+		if err != nil || e.serverErr != nil {
+			t.Fatalf("client %v, server %v", err, e.serverErr)
+		}
+		if !slices.Equal(e.client.start.records, e.server.start.records) {
+			t.Fatalf("ends drew %v and %v", e.client.start.records, e.server.start.records)
+		}
+		for _, s := range seen {
+			if slices.Equal(s, e.client.start.records) {
+				t.Fatalf("two connections drew the same schedule %v", s)
+			}
+		}
+		seen = append(seen, e.client.start.records)
+	}
+}
+
+func TestStartPlanStaysInRange(t *testing.T) {
+	var seed [32]byte
+	// A server packet first, one too small and one too large: brought into
+	// range after startTries draws.
+	got := startPlan(fixedModel{-100, 5, 5000, -30}, seed)
+	if want := []int{100, startRecordOverhead, startMaxPacket, -30}; !slices.Equal(got, want) {
+		t.Fatalf("plan %v, want %v", got, want)
+	}
+	if got := startPlan(fixedModel{}, seed); len(got) != 0 {
+		t.Fatalf("plan from an empty draw %v", got)
+	}
+}
+
+func TestStartRecordsSpanOnlyFromAFullPacket(t *testing.T) {
+	for _, tc := range []struct{ packets, want []int }{
+		{[]int{1448, 1448, 100}, []int{2996}},
+		{[]int{1447, 100}, []int{1447, 100}},
+		{[]int{-1448, 50, -1448}, []int{-1448, 50, -1448}},
+		{[]int{1448, -1448, -20, 30}, []int{1448, -1468, 30}},
+	} {
+		if got := startRecords(tc.packets); !slices.Equal(got, tc.want) {
+			t.Errorf("startRecords(%v) = %v, want %v", tc.packets, got, tc.want)
+		}
+	}
+}
+
+func TestParseCredentialStreamIsExact(t *testing.T) {
+	k := ticketKey(t)
+	next, err := k.Issue(3, 176)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := credentialStream(next)
+	for i := range len(b) {
+		if c, err := parseCredentialStream(b[:i]); c != nil || err != nil {
+			t.Fatalf("a %d-byte prefix of %d parsed: %v, %v", i, len(b), c, err)
+		}
+	}
+	c, err := parseCredentialStream(b)
+	if err != nil || !bytes.Equal(c.Ticket, next.Ticket) || c.PSK != next.PSK || !bytes.Equal(c.FullTicket, next.FullTicket) {
+		t.Fatalf("parsed %v, %v", c, err)
+	}
+	if _, err := parseCredentialStream(append(b, 0)); err == nil {
+		t.Fatal("a trailing byte was accepted")
+	}
+	if _, err := parseCredentialStream([]byte{0, 0}); err == nil {
+		t.Fatal("an empty ticket was accepted")
+	}
+}
+
+func TestStartShapingReadDeadlineAppliesDuringTheSchedule(t *testing.T) {
+	e, err := startPair(t, fixedModel{100, -200, 100, -200}, fixedModel{100, -200, 100, -200})
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	// The server has nothing to send, so the client waits for data that
+	// does not come, during and after the schedule.
+	e.client.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	start := time.Now()
+	_, err = e.client.Read(make([]byte, 10))
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read returned %v, want a deadline error", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("read took %v", d)
+	}
+}
+
+func TestStartShapingFailsWhenThePeerStops(t *testing.T) {
+	defer func(d time.Duration) { startTimeout = d }(startTimeout)
+	startTimeout = 300 * time.Millisecond
+	cover := mustCover(t, "www.cloudflare.com")
+	k := ticketKey(t)
+	cred, err := k.Issue(7, cover.TicketLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	// The server completes the opening but its schedule expects the client to
+	// send twice before it answers, and the client's expects an answer after
+	// once: each waits for the other.
+	srvDone := make(chan struct{})
+	// Server reads startTimeout, so it must return before the deferred
+	// restore runs.
+	defer func() { ln.Close(); <-srvDone }()
+	go func() {
+		defer close(srvDone)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		Server(c, ServerConfig{TicketKey: k, Cover: cover, MaxAge: time.Hour,
+			Replay: NewReplayCache(16, time.Hour), StartShaping: fixedModel{100, 100, -200}})
+	}()
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := Client(raw, ClientConfig{Pool: pool(t), Cover: cover, Credential: cred,
+			StartShaping: fixedModel{100, -200, 100}})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("client opened")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("client hung on a stalled schedule")
+	}
+}
+
+func TestStartShapingCloseDuringTheScheduleDoesNotHang(t *testing.T) {
+	defer func(d time.Duration) { startGrace = d }(startGrace)
+	startGrace = 200 * time.Millisecond
+	model := fixedModel{100, -200, 100, -200, 100, -200}
+	e, err := startPair(t, model, model)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	done := make(chan struct{})
+	go func() {
+		e.client.Close()
+		e.client.Read(make([]byte, 1))
+		e.client.Write([]byte("x"))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close, Read or Write hung during the schedule")
+	}
+}

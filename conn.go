@@ -81,6 +81,9 @@ type Keys struct {
 type Session struct {
 	Client, Server Keys
 	Suite          uint16
+	// StartSeed seeds the start-shaping schedule, so both ends draw the same
+	// one without sending it.
+	StartSeed [32]byte
 }
 
 // Transcript binds the opening record payloads in wire order, including the
@@ -166,6 +169,17 @@ func DeriveSession(psk, shared []byte, suite uint16, transcript []byte) (*Sessio
 		d.out.Key = out[:keyLen]
 		copy(d.out.IV[:], out[keyLen:])
 	}
+	var seed []byte
+	var err error
+	if suite == TLS_AES_256_GCM_SHA384 {
+		seed, err = hkdf.Key(sha512.New384, shared, psk, "twiddle start shaping"+transcriptHash, len(s.StartSeed))
+	} else {
+		seed, err = hkdf.Key(sha256.New, shared, psk, "twiddle start shaping"+transcriptHash, len(s.StartSeed))
+	}
+	if err != nil {
+		return nil, err
+	}
+	copy(s.StartSeed[:], seed)
 	return s, nil
 }
 
@@ -247,6 +261,10 @@ type Conn struct {
 	// by Client or Server before the connection is handed out, and read-only
 	// after, so it needs no lock.
 	fullHandshake bool
+
+	// start runs the start-shaping schedule, when the connection has one. Set
+	// before the connection is handed out and never changed.
+	start *startShaping
 }
 
 // FullHandshake reports whether this connection opened with a full handshake
@@ -323,6 +341,14 @@ func (c *Conn) WriteBuffers(bufs ...[]byte) (int, error) {
 }
 
 func (c *Conn) write(src gather) (int, error) {
+	if s := c.start; s != nil && !s.flushed.Load() {
+		return c.writeDuringStart(s, src)
+	}
+	return c.writeRecords(src)
+}
+
+// writeRecords is write without the start-shaping schedule.
+func (c *Conn) writeRecords(src gather) (int, error) {
 	total := src.n
 	c.wmu.Lock()
 	if c.werr != nil {
@@ -497,6 +523,19 @@ func (c *Conn) consumeRecord() (typ byte, payload []byte, err error) {
 	return c.openRecord(c.recvHdr[:], make([]byte, n))
 }
 
+// consumeSizedRecord is consumeRecord that also returns the record's length on
+// the wire, header included.
+func (c *Conn) consumeSizedRecord() (typ byte, payload []byte, wire int, err error) {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	n, err := c.readHeader()
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	typ, payload, err = c.openRecord(c.recvHdr[:], make([]byte, n))
+	return typ, payload, recordHeaderLen + n, err
+}
+
 // readPlainRecord reads one unencrypted record, header included, through the
 // connection's read buffer.
 func (c *Conn) readPlainRecord() ([]byte, error) {
@@ -549,6 +588,11 @@ func (c *Conn) openRecord(hdr, buf []byte) (byte, []byte, error) {
 // common io.Copy path copies each byte once. Otherwise it is decrypted in a
 // pooled buffer and handed out across as many calls as b needs.
 func (c *Conn) Read(b []byte) (int, error) {
+	if s := c.start; s != nil && !s.readOver.Load() {
+		if n, err, done := c.readDuringStart(s, b); done {
+			return n, err
+		}
+	}
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
 	for len(c.pending) == 0 {
@@ -626,8 +670,29 @@ func (c *Conn) Close() error {
 	return c.raw.Close()
 }
 
-func (c *Conn) LocalAddr() net.Addr                { return c.raw.LocalAddr() }
-func (c *Conn) RemoteAddr() net.Addr               { return c.raw.RemoteAddr() }
-func (c *Conn) SetDeadline(t time.Time) error      { return c.raw.SetDeadline(t) }
-func (c *Conn) SetReadDeadline(t time.Time) error  { return c.raw.SetReadDeadline(t) }
-func (c *Conn) SetWriteDeadline(t time.Time) error { return c.raw.SetWriteDeadline(t) }
+func (c *Conn) LocalAddr() net.Addr  { return c.raw.LocalAddr() }
+func (c *Conn) RemoteAddr() net.Addr { return c.raw.RemoteAddr() }
+
+func (c *Conn) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
+}
+
+// SetReadDeadline applies to Read. While the start-shaping schedule runs, its
+// own reads run without it, bounded by startTimeout instead, and it reaches
+// the socket when the schedule ends.
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	if s := c.start; s != nil && !s.over.Load() && s.setReadDeadline(t) {
+		return nil
+	}
+	return c.raw.SetReadDeadline(t)
+}
+
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	if s := c.start; s != nil && !s.over.Load() {
+		s.setWriteDeadline(t)
+	}
+	return c.raw.SetWriteDeadline(t)
+}
