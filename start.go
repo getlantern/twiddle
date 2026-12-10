@@ -382,7 +382,7 @@ func (s *startShaping) next(capacity int) (byte, []byte) {
 	}
 	if len(s.out) == 0 && s.err == nil && s.handedOut.Load() {
 		deadline := time.Now().Add(s.grace)
-		for len(s.out) == 0 && s.err == nil && s.waitLocked(deadline) {
+		for len(s.out) == 0 && s.err == nil && s.waitLocked(until(deadline)) {
 		}
 	}
 	n := min(capacity, len(s.out))
@@ -443,14 +443,19 @@ func (s *startShaping) credential() (*Credential, error) {
 	return nil, errMalformed
 }
 
-// waitLocked waits on cond until it is signalled or deadline passes, and
-// reports false once deadline has passed. s.mu must be held.
-func (s *startShaping) waitLocked(deadline time.Time) bool {
-	if deadline.IsZero() {
+// waitLocked waits on cond until it is signalled or the deadline passes, and
+// reports false once the deadline has passed. deadline returns the current
+// deadline, zero for none. A wake from the deadline's timer is a timeout only
+// if the deadline is still the one it was armed for: one extended or cleared
+// during the wait reports true, and the caller's next call waits on it. s.mu
+// must be held.
+func (s *startShaping) waitLocked(deadline func() time.Time) bool {
+	dl := deadline()
+	if dl.IsZero() {
 		s.cond.Wait()
 		return true
 	}
-	d := time.Until(deadline)
+	d := time.Until(dl)
 	if d <= 0 {
 		return false
 	}
@@ -463,8 +468,16 @@ func (s *startShaping) waitLocked(deadline time.Time) bool {
 	})
 	s.cond.Wait()
 	t.Stop()
-	return !expired || time.Now().Before(deadline)
+	return !expired || !deadline().Equal(dl) || time.Now().Before(dl)
 }
+
+// readDeadline and writeDeadline are the deadlines held during the
+// schedule. s.mu must be held.
+func (s *startShaping) readDeadline() time.Time  { return s.rdl }
+func (s *startShaping) writeDeadline() time.Time { return s.wdl }
+
+// until is a fixed deadline for waitLocked.
+func until(t time.Time) func() time.Time { return func() time.Time { return t } }
 
 // setReadDeadline records t while the schedule reads, and reports false once
 // it has stopped, for the caller to set t on the socket instead.
@@ -503,7 +516,7 @@ func (s *startShaping) awaitDelivery() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for (len(s.out) > 0 || len(s.hs) > 0 || s.inflight || s.flushing) && s.err == nil {
-		if !s.waitLocked(deadline) {
+		if !s.waitLocked(until(deadline)) {
 			return false
 		}
 	}
@@ -546,7 +559,7 @@ func (c *Conn) writeDuringStart(s *startShaping, src gather) (int, error) {
 		}
 		room := startMaxQueued - len(s.out)
 		if room <= 0 {
-			if !s.waitLocked(s.wdl) {
+			if !s.waitLocked(s.writeDeadline) {
 				s.mu.Unlock()
 				return taken, os.ErrDeadlineExceeded
 			}
@@ -572,7 +585,7 @@ func (c *Conn) writeDuringStart(s *startShaping, src gather) (int, error) {
 	// Wait for it under the caller's write deadline, which SetWriteDeadline
 	// can still change while it runs.
 	for s.flushing && s.err == nil {
-		if !s.waitLocked(s.wdl) {
+		if !s.waitLocked(s.writeDeadline) {
 			s.mu.Unlock()
 			return taken, os.ErrDeadlineExceeded
 		}
@@ -600,7 +613,7 @@ func (c *Conn) readDuringStart(s *startShaping, b []byte) (n int, err error, don
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for len(s.in) == 0 && s.running && s.err == nil {
-		if !s.waitLocked(s.rdl) {
+		if !s.waitLocked(s.readDeadline) {
 			return 0, os.ErrDeadlineExceeded, true
 		}
 	}

@@ -1100,3 +1100,47 @@ func TestStartShapingWriteQueuesAtMostTheBound(t *testing.T) {
 		t.Fatalf("queued %d bytes, over the bound of %d", queued, startMaxQueued)
 	}
 }
+
+func TestStartShapingReadHonoursADeadlineExtendedDuringIt(t *testing.T) {
+	s := &startShaping{running: true}
+	s.cond = sync.NewCond(&s.mu)
+	s.setReadDeadline(time.Now().Add(time.Second))
+	type result struct {
+		n   int
+		err error
+	}
+	res := make(chan result, 1)
+	go func() {
+		n, err, _ := (&Conn{}).readDuringStart(s, make([]byte, 1))
+		res <- result{n, err}
+	}()
+	time.Sleep(200 * time.Millisecond)
+	// Extend the deadline without waking the Read, so the old deadline's
+	// timer is what wakes it.
+	s.mu.Lock()
+	s.rdl = time.Now().Add(time.Hour)
+	s.mu.Unlock()
+	time.Sleep(1300 * time.Millisecond) // past the old deadline
+	s.mu.Lock()
+	s.in = []byte("x")
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	select {
+	case r := <-res:
+		if r.err != nil || r.n != 1 {
+			t.Fatalf("Read returned %d, %v after its deadline was extended", r.n, r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Read did not wake")
+	}
+}
+
+func TestStartShapingWaitReportsAnUnchangedDeadline(t *testing.T) {
+	s := &startShaping{}
+	s.cond = sync.NewCond(&s.mu)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.waitLocked(until(time.Now().Add(20 * time.Millisecond))) {
+		t.Fatal("a wait woken by its own deadline did not report it")
+	}
+}
