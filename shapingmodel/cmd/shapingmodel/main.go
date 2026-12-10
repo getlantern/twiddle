@@ -323,6 +323,11 @@ func decodeQuantizers(b []byte, wantOrder uint32) ([]sizeQuantizer, error) {
 		if n := len(e.Empirical.Lookup); n == 0 || n > maxSize {
 			return nil, fmt.Errorf("position %d: lookup of %d sizes", i, n)
 		}
+		for k, b := range e.Empirical.Bins {
+			if len(b.Values) != len(b.Counts) {
+				return nil, fmt.Errorf("position %d bin %d: %d values but %d counts", i, k, len(b.Values), len(b.Counts))
+			}
+		}
 		qs = append(qs, sizeQuantizer{lookup: e.Empirical.Lookup, bins: e.Empirical.Bins})
 	}
 	return qs, nil

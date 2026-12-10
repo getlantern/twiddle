@@ -164,3 +164,13 @@ func TestBuildRejectsBadPositionsAndSequences(t *testing.T) {
 		t.Fatal("a two-packet sequence at position 0 accepted")
 	}
 }
+
+func TestDecodeQuantizersRejectsMismatchedBins(t *testing.T) {
+	model := `{"markov_order": 1, "quantizer": {"PerPacket": [{
+		"direction": {"quantization": "Identity"},
+		"size": {"quantization": {"Empirical": {"lookup": [0], "bins": [{"values": [100], "counts": []}]}}}
+	}]}}`
+	if _, err := decodeQuantizers([]byte(model), 1); err == nil {
+		t.Fatal("a bin with more values than counts was accepted")
+	}
+}
