@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -173,6 +174,9 @@ type startShaping struct {
 	running bool
 	// flushing is true while the schedule writes what it left queued.
 	flushing bool
+	// inflight is set while the schedule writes a record next took from out
+	// or hs, which awaitDelivery must wait for.
+	inflight bool
 	err      error
 	out      []byte // queued by Write
 	hs       []byte // the server's credential stream, sent ahead of out
@@ -320,7 +324,9 @@ func (c *Conn) runStartSchedule(s *startShaping) error {
 		padTo := abs(size) - recordHeaderLen - c.send.Overhead()
 		if (size > 0) == s.client {
 			typ, payload := s.next(padTo - 1)
-			if err := c.writeRecord(typ, payload, padTo); err != nil {
+			err := c.writeRecord(typ, payload, padTo)
+			s.sent()
+			if err != nil {
 				return err
 			}
 			continue
@@ -371,6 +377,7 @@ func (s *startShaping) next(capacity int) (byte, []byte) {
 		n := min(capacity, len(s.hs))
 		p := bytes.Clone(s.hs[:n])
 		s.hs = s.hs[n:]
+		s.inflight = true
 		return contentHandshake, p
 	}
 	if len(s.out) == 0 && s.err == nil && s.handedOut.Load() {
@@ -381,8 +388,17 @@ func (s *startShaping) next(capacity int) (byte, []byte) {
 	n := min(capacity, len(s.out))
 	p := bytes.Clone(s.out[:n])
 	s.out = s.out[n:]
+	s.inflight = n > 0
 	s.cond.Broadcast()
 	return contentAppData, p
+}
+
+// sent marks the record next returned as written.
+func (s *startShaping) sent() {
+	s.mu.Lock()
+	s.inflight = false
+	s.cond.Broadcast()
+	s.mu.Unlock()
 }
 
 // received takes one record the peer sent during the schedule.
@@ -476,53 +492,81 @@ func (s *startShaping) setWriteDeadline(t time.Time) bool {
 	return true
 }
 
-// awaitDelivery waits, at most startCloseWait, for the schedule to deliver
-// what Writes queued during it, so that closing straight after a Write does
-// not discard it. With nothing queued it returns at once, so a peer cannot
-// stall Close by holding the schedule. It reports false if it gave up.
+// awaitDelivery waits, at most startCloseWait, for the schedule to write
+// what Writes queued and the credential the server owes, so that closing
+// straight after a Write does not discard it. A record the schedule has taken
+// counts until its write completes. With nothing queued it returns at once,
+// so a peer cannot stall Close by holding the schedule. It reports false if
+// it gave up.
 func (s *startShaping) awaitDelivery() bool {
+	deadline := time.Now().Add(startCloseWait)
 	s.mu.Lock()
-	// hs is the credential, which the server's schedule delivers after
-	// Server has returned: a server that closes at once must not cut it off.
-	queued := len(s.out) > 0 || len(s.hs) > 0 || s.flushing
-	s.mu.Unlock()
-	if !queued {
-		return true
+	defer s.mu.Unlock()
+	for (len(s.out) > 0 || len(s.hs) > 0 || s.inflight || s.flushing) && s.err == nil {
+		if !s.waitLocked(deadline) {
+			return false
+		}
 	}
-	t := time.NewTimer(startCloseWait)
-	defer t.Stop()
+	return s.err == nil
+}
+
+// close fails Writes and wakes Reads from now on, and reports whether the
+// schedule still holds the socket.
+func (s *startShaping) close() (running bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err == nil {
+		s.err = net.ErrClosed
+	}
+	s.cond.Broadcast()
 	select {
 	case <-s.done:
-		return true
-	case <-t.C:
 		return false
+	default:
+		return true
 	}
 }
 
-// writeDuringStart queues src while the schedule runs. Once it has ended, it
-// waits for what was queued to be written and then writes src.
+// writeDuringStart queues src while the schedule runs, at most
+// startMaxQueued at a time, waiting for room under the write deadline. Once
+// the schedule has ended, it waits for what was queued to be written and then
+// writes the rest of src. On an error it returns how much of src it took.
 func (c *Conn) writeDuringStart(s *startShaping, src gather) (int, error) {
+	taken := 0
 	s.mu.Lock()
-	for s.running && len(s.out)+src.n > startMaxQueued && len(s.out) > 0 && s.err == nil {
-		if !s.waitLocked(s.wdl) {
+	for s.running && src.n > 0 {
+		if s.err != nil {
+			err := s.err
 			s.mu.Unlock()
-			return 0, os.ErrDeadlineExceeded
+			return taken, err
 		}
+		if !s.wdl.IsZero() && !time.Now().Before(s.wdl) {
+			s.mu.Unlock()
+			return taken, os.ErrDeadlineExceeded
+		}
+		room := startMaxQueued - len(s.out)
+		if room <= 0 {
+			if !s.waitLocked(s.wdl) {
+				s.mu.Unlock()
+				return taken, os.ErrDeadlineExceeded
+			}
+			continue
+		}
+		n := min(room, src.n)
+		start := len(s.out)
+		s.out = append(s.out, make([]byte, n)...)
+		src.read(s.out[start:])
+		taken += n
+		s.cond.Broadcast()
+	}
+	if src.n == 0 {
+		s.mu.Unlock()
+		return taken, nil
 	}
 	if s.err != nil {
 		err := s.err
 		s.mu.Unlock()
-		return 0, err
-	}
-	if s.running {
-		if !s.wdl.IsZero() && !time.Now().Before(s.wdl) {
-			s.mu.Unlock()
-			return 0, os.ErrDeadlineExceeded
-		}
-		s.out = src.appendTo(s.out)
-		s.cond.Broadcast()
-		s.mu.Unlock()
-		return src.n, nil
+		return taken, err
 	}
 	// The schedule has ended, and its flush of what was queued goes first.
 	// Wait for it under the caller's write deadline, which SetWriteDeadline
@@ -530,7 +574,7 @@ func (c *Conn) writeDuringStart(s *startShaping, src gather) (int, error) {
 	for s.flushing && s.err == nil {
 		if !s.waitLocked(s.wdl) {
 			s.mu.Unlock()
-			return 0, os.ErrDeadlineExceeded
+			return taken, os.ErrDeadlineExceeded
 		}
 	}
 	s.mu.Unlock()
@@ -540,9 +584,10 @@ func (c *Conn) writeDuringStart(s *startShaping, src gather) (int, error) {
 		s.mu.Lock()
 		err := s.err
 		s.mu.Unlock()
-		return 0, err
+		return taken, err
 	}
-	return c.writeRecords(src)
+	n, err := c.writeRecords(src)
+	return taken + n, err
 }
 
 // readDuringStart returns application data received during the schedule.

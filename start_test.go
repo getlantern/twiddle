@@ -10,6 +10,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,6 +105,9 @@ func startPairIn(t *testing.T, mode StartMode, clientModel, serverModel StartMod
 	raw, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if startHooks.client != nil {
+		startHooks.client(raw)
 	}
 	spy := &spyConn{Conn: raw}
 	cc, next, err := Client(spy, ClientConfig{
@@ -648,6 +653,7 @@ func TestStartShapingCloseGivesUpOnAStalledPeer(t *testing.T) {
 
 func TestStartShapingCloseDoesNotHangBehindABlockedFlush(t *testing.T) {
 	slowSchedule(t)
+	smallBuffers(t)
 	defer func(d time.Duration) { startCloseWait = d }(startCloseWait)
 	startCloseWait = 200 * time.Millisecond
 	e, err := startPair(t, longModel, longModel)
@@ -656,7 +662,7 @@ func TestStartShapingCloseDoesNotHangBehindABlockedFlush(t *testing.T) {
 	}
 	// More than the socket buffers hold, queued during the schedule, for a
 	// client that never reads it: the flush blocks once the schedule ends.
-	if _, err := e.server.Write(make([]byte, 32<<20)); err != nil {
+	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(700 * time.Millisecond)
@@ -809,12 +815,21 @@ func TestStartSizesEndsThatDoNotBothUseItFail(t *testing.T) {
 var startHooks struct {
 	beforeServer func(net.Conn)
 	afterServer  func(*Conn)
+	client       func(net.Conn)
+}
+
+// smallBuffers shrinks both ends' socket buffers, so that a flush of
+// startMaxQueued blocks on a client that does not read.
+func smallBuffers(t *testing.T) {
+	t.Helper()
+	setStartHooks(t, func(c net.Conn) { c.(*net.TCPConn).SetWriteBuffer(16 << 10) }, nil)
+	startHooks.client = func(c net.Conn) { c.(*net.TCPConn).SetReadBuffer(16 << 10) }
 }
 
 func setStartHooks(t *testing.T, before func(net.Conn), after func(*Conn)) {
 	t.Helper()
 	startHooks.beforeServer, startHooks.afterServer = before, after
-	t.Cleanup(func() { startHooks.beforeServer, startHooks.afterServer = nil, nil })
+	t.Cleanup(func() { startHooks.beforeServer, startHooks.afterServer, startHooks.client = nil, nil, nil })
 }
 
 func TestStartShapingServerCloseStillDeliversTheCredential(t *testing.T) {
@@ -877,13 +892,14 @@ func TestStartShapingClearsADeadlineSetOnTheSocket(t *testing.T) {
 
 func TestStartShapingWriteDuringTheFlushHonoursItsDeadline(t *testing.T) {
 	slowSchedule(t)
+	smallBuffers(t)
 	e, err := startPair(t, longModel, longModel)
 	if err != nil || e.serverErr != nil {
 		t.Fatalf("client %v, server %v", err, e.serverErr)
 	}
 	// Queued during the schedule for a client that never reads it, so the
 	// flush blocks once the schedule ends.
-	if _, err := e.server.Write(make([]byte, 32<<20)); err != nil {
+	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(700 * time.Millisecond)
@@ -956,5 +972,131 @@ func TestStartShapingClientHonoursTheSocketDeadline(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("client outlived its socket deadline")
+	}
+}
+
+// blockingConn blocks every Write once block is set, until unblock closes.
+type blockingConn struct {
+	net.Conn
+	block   atomic.Bool
+	unblock chan struct{}
+}
+
+func (c *blockingConn) Write(p []byte) (int, error) {
+	if c.block.Load() {
+		<-c.unblock
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func TestStartShapingCloseIsNotHeldByABlockedScheduledWrite(t *testing.T) {
+	slowSchedule(t)
+	var model fixedModel
+	for range 4 {
+		model = append(model, longModel...)
+	}
+	bc := &blockingConn{unblock: make(chan struct{})}
+	defer close(bc.unblock)
+	cover := mustCover(t, "www.cloudflare.com")
+	k := ticketKey(t)
+	cred, err := k.Issue(7, cover.TicketLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	srv := make(chan *Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			srv <- nil
+			return
+		}
+		bc.Conn = c
+		sc, _ := Server(bc, ServerConfig{TicketKey: k, Cover: cover, MaxAge: time.Hour,
+			Replay: NewReplayCache(16, time.Hour), StartShaping: model, StartMode: StartSchedule})
+		srv <- sc
+	}()
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	cc, _, err := Client(raw, ClientConfig{Pool: pool(t), Cover: cover, Credential: cred,
+		StartShaping: model, StartMode: StartSchedule})
+	sc := <-srv
+	if err != nil || sc == nil {
+		t.Fatalf("client %v, server %v", err, sc)
+	}
+	defer cc.Close()
+	// The credential is out. The server's next padding write blocks.
+	bc.block.Store(true)
+	time.Sleep(300 * time.Millisecond)
+	done := make(chan struct{})
+	go func() { sc.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close waited behind the schedule's blocked write")
+	}
+}
+
+func TestStartShapingWriteAfterCloseFails(t *testing.T) {
+	slowSchedule(t)
+	var model fixedModel
+	for range 4 {
+		model = append(model, longModel...)
+	}
+	e, err := startPair(t, model, model)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	e.server.Close()
+	if _, err := e.server.Write([]byte("late")); err == nil {
+		t.Fatal("a Write after Close succeeded during the schedule")
+	}
+	done := make(chan error, 1)
+	go func() { _, err := e.server.Read(make([]byte, 1)); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a Read after Close succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a Read after Close kept waiting on the schedule")
+	}
+}
+
+func TestStartShapingAwaitDeliveryWaitsForAnInflightRecord(t *testing.T) {
+	defer func(d time.Duration) { startCloseWait = d }(startCloseWait)
+	startCloseWait = 100 * time.Millisecond
+	s := &startShaping{inflight: true, done: make(chan struct{})}
+	s.cond = sync.NewCond(&s.mu)
+	if s.awaitDelivery() {
+		t.Fatal("awaitDelivery reported delivery with a record still being written")
+	}
+	go func() { time.Sleep(20 * time.Millisecond); s.sent() }()
+	startCloseWait = 2 * time.Second
+	if !s.awaitDelivery() {
+		t.Fatal("awaitDelivery gave up after the record was written")
+	}
+}
+
+func TestStartShapingWriteQueuesAtMostTheBound(t *testing.T) {
+	sc := stalledServer(t)
+	sc.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
+	n, err := sc.Write(make([]byte, 3*startMaxQueued))
+	if !errors.Is(err, os.ErrDeadlineExceeded) || n != startMaxQueued {
+		t.Fatalf("Write took %d bytes with %v, want %d and a deadline error", n, err, startMaxQueued)
+	}
+	sc.start.mu.Lock()
+	queued := len(sc.start.out)
+	sc.start.mu.Unlock()
+	if queued > startMaxQueued {
+		t.Fatalf("queued %d bytes, over the bound of %d", queued, startMaxQueued)
 	}
 }

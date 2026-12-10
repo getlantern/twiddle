@@ -168,13 +168,17 @@ from a local server, 30 samples per transport interleaved in rounds:
   two, 4.5% with three to five and 1.8% with six or more: 0.47 on average.
   Before `Client` returns, the client's turns send padding at once rather
   than waiting `startGrace`, since nothing can have been written yet.
+- Writes during the schedule queue at most `startMaxQueued` (1 MiB); a
+  larger Write waits for room under its write deadline.
 - `Close` during the schedule waits, at most `startCloseWait` (5 s), for it
-  to deliver what Writes queued, so a write followed by a close is not lost.
-  A server's credential counts as queued until its schedule has sent it, so a
-  server that closes at once does not cut off the client's rotation. With
-  nothing queued it does not wait, and if the peer has not taken the
-  data by then it closes the socket without close_notify, so a peer cannot
-  hold `Close`.
+  to write what Writes queued, including a record it is writing, so a write
+  followed by a close is not lost. A server's credential counts as queued
+  until its schedule has sent it, so a server that closes at once does not
+  cut off the client's rotation. With nothing queued it does not wait. Later
+  Writes fail and waiting Reads return. If the peer has not taken the data
+  by then, or the schedule is still running, `Close` skips close_notify,
+  which would wait behind the schedule's own writes, and closes the socket:
+  a peer cannot hold `Close`.
 - The schedule clears any deadline left on the socket from the opening, and
   startTimeout bounds it instead.
 - Deadlines set during the schedule are held. The read deadline reaches the

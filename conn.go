@@ -688,13 +688,18 @@ func (c *Conn) release(bp *[]byte) {
 // second alert would itself be the anomaly.
 //
 // During the start-shaping schedule Close first waits, at most
-// startCloseWait, for the schedule to deliver what Writes queued. If the peer
-// has not taken it by then, Close skips close_notify, which would queue
-// behind it, and closes the socket.
+// startCloseWait, for the schedule to write what Writes queued and the
+// credential the server owes, then fails later Writes and wakes Reads. If the
+// peer has not taken it all by then, or the schedule is still running, Close
+// skips close_notify, which would wait behind the schedule's own writes, and
+// closing the socket ends the schedule.
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
-		if s := c.start; s != nil && !s.awaitDelivery() {
-			return
+		if s := c.start; s != nil {
+			delivered := s.awaitDelivery()
+			if running := s.close(); !delivered || running {
+				return
+			}
 		}
 		_ = c.writeSized(contentAlert, []byte{alertWarning, alertCloseNotify}, closeNotifyWire)
 	})
