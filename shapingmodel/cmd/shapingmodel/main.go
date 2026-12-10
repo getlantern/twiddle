@@ -145,9 +145,15 @@ func build(hist, modelJSON []byte, positions int, keep float64) ([]byte, error) 
 		if i == 0 {
 			want = 1
 		}
+		q := quantizers[i]
 		for _, e := range h.counts {
 			if len(e.seq) != want {
 				return nil, fmt.Errorf("position %d: sequence of %d packets, want %d for a Markov order 1 model", i, len(e.seq), want)
+			}
+			// The outcome must name a bin of this position's quantizer; a
+			// prefix that does not is skipped by the packer, as intended.
+			if out := e.seq[len(e.seq)-1]; !q.identity && int(out.size) >= len(q.bins) {
+				return nil, fmt.Errorf("position %d: outcome is bin %d, but the quantizer has bins 0 to %d", i, out.size, len(q.bins)-1)
 			}
 		}
 	}
@@ -269,9 +275,9 @@ func decodeProfile(b []byte) (*profile, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Each entry takes at least a byte: a larger count is truncated data,
-		// and must not reach make.
-		if entries > uint64(len(d.b)-d.pos) {
+		// Each entry takes at least two bytes, a length and a count: a larger
+		// count is truncated data, and must not reach make.
+		if entries > uint64(len(d.b)-d.pos)/2 {
 			return nil, errShort
 		}
 		h := histogram{counts: make([]entry, 0, entries)}
@@ -280,7 +286,9 @@ func decodeProfile(b []byte) (*profile, error) {
 			if err != nil {
 				return nil, err
 			}
-			if l > uint64(len(d.b)-d.pos) {
+			// Each packet takes at least five bytes: a masked timestamp, and a
+			// direction and size that are each a tag and a value.
+			if l > uint64(len(d.b)-d.pos)/5 {
 				return nil, errShort
 			}
 			seq := make([]projection, l)

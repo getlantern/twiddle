@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/hex"
+	"errors"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -203,5 +205,27 @@ func TestDecodeProfileRejectsOverflowsAndHugeCounts(t *testing.T) {
 		if _, err := decodeProfile(b); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+func TestBuildRejectsAnOutcomePastTheBins(t *testing.T) {
+	// Position 1 has two bins; an outcome in bin 2 belongs to another
+	// profile's quantizer.
+	var p postcard
+	p = p.varint(2)
+	p = p.histogram([]tinyEntry{{[][2]uint64{{1, 100}}, 3}}, 1)
+	p = p.histogram([]tinyEntry{{[][2]uint64{{1, 0}, {0, 2}}, 10}}, 2)
+	p = p.varint(1)
+	if _, err := build(p, tinyModel(), 2, 1); err == nil || !strings.Contains(err.Error(), "bins 0 to 1") {
+		t.Fatalf("build returned %v, want the outcome rejected", err)
+	}
+}
+
+func TestDecodeProfileBoundsASequenceByItsBytes(t *testing.T) {
+	// One histogram, one entry, and a sequence of 30 packets in 100 bytes,
+	// where they would take at least 150: refused before allocating them.
+	b := append([]byte{1, 1, 30}, make([]byte, 100)...)
+	if _, err := decodeProfile(b); !errors.Is(err, errShort) {
+		t.Fatalf("decodeProfile returned %v, want errShort", err)
 	}
 }
