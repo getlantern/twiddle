@@ -100,14 +100,36 @@ var startCloseWait = 5 * time.Second
 
 var errStartMismatch = errors.New("twiddle: start-shaping record does not match the schedule")
 
+// checkStartModel fails for a StartSchedule model that draws no packets, so
+// that a misconfigured end fails before the server spends the client's ticket
+// rather than after. StartSizes reads a zero draw as a packet to send
+// unpadded, so it has no such check.
+func checkStartModel(m StartModel, mode StartMode) error {
+	if m == nil || mode != StartSchedule {
+		return nil
+	}
+	if len(m.Schedule(rand.New(rand.NewChaCha8([32]byte{})), 1, true)) == 0 {
+		return errStartEmpty
+	}
+	return nil
+}
+
+var errStartEmpty = errors.New("twiddle: start-shaping model draws no packets")
+
 // startPlan draws the schedule's packets from m and turns them into records.
-func startPlan(m StartModel, seed [32]byte) []int {
+// It fails for a model that draws none, such as a shapingmodel.Model not from
+// Open. A schedule shorter than startPackets is fine: the server sends what is
+// left of its credential right after it.
+func startPlan(m StartModel, seed [32]byte) ([]int, error) {
 	rng := rand.New(rand.NewChaCha8(seed))
 	var packets []int
 	for range startTries {
 		packets = m.Schedule(rng, startPackets, true)
+		if len(packets) == 0 {
+			return nil, errStartEmpty
+		}
 		if startFits(packets) {
-			return startRecords(packets)
+			return startRecords(packets), nil
 		}
 	}
 	// Rare: bring each packet within range, keeping its direction, and make
@@ -122,7 +144,7 @@ func startPlan(m StartModel, seed [32]byte) []int {
 		}
 		packets[i] = size
 	}
-	return startRecords(packets)
+	return startRecords(packets), nil
 }
 
 func startFits(packets []int) bool {
@@ -177,10 +199,13 @@ type startShaping struct {
 	// inflight is set while the schedule writes a record next took from out
 	// or hs, which awaitDelivery must wait for.
 	inflight bool
-	err      error
-	out      []byte // queued by Write
-	hs       []byte // the server's credential stream, sent ahead of out
-	in       []byte // application data received, not yet Read
+	// closing is set once Close starts waiting for delivery: Writes from
+	// then on fail, so none can queue data after Close has checked the queue.
+	closing bool
+	err     error
+	out     []byte // queued by Write
+	hs      []byte // the server's credential stream, sent ahead of out
+	in      []byte // application data received, not yet Read
 	// rdl and wdl are the caller's deadlines, for Reads and Writes that wait
 	// on cond while the schedule runs. The schedule's own reads run without
 	// the read deadline, which reaches the socket once they end. Its writes of
@@ -241,7 +266,7 @@ func (c *Conn) startSchedule(records []int, client bool, hs []byte) {
 	// could not clear it until the schedule ends. startTimeout bounds the
 	// schedule instead. The opening ends when Server returns, but Client
 	// returns only once the credential has arrived, so on the client the
-	// deadline holds until then: see Client.
+	// deadline holds until then: see credentialIn.
 	if !client {
 		c.raw.SetDeadline(time.Time{})
 	}
@@ -263,6 +288,7 @@ func (c *Conn) runStart(s *startShaping) {
 
 	s.order.Lock()
 	defer s.order.Unlock()
+	var flushWatchdog *time.Timer
 	s.mu.Lock()
 	pending, hs := s.out, s.hs
 	s.out, s.hs = nil, nil
@@ -283,13 +309,24 @@ func (c *Conn) runStart(s *startShaping) {
 		// behind it, with no deadline at all. Measured from here rather than
 		// the schedule's start, so a slow peer that is still reading is not
 		// cut off.
-		c.raw.SetWriteDeadline(time.Now().Add(s.timeout))
+		if c.raw.SetWriteDeadline(time.Now().Add(s.timeout)) != nil {
+			// A socket that refuses deadlines is bounded by closing it
+			// instead: the flush still delivers what Writes were told they
+			// wrote, if the peer takes it in time.
+			flushWatchdog = time.AfterFunc(s.timeout, func() {
+				s.timedOut.Store(true)
+				c.raw.Close()
+			})
+		}
 	}
 	if err == nil && len(hs) > 0 {
 		err = c.writeHandshake(hs)
 	}
 	if err == nil && len(pending) > 0 {
 		_, err = c.writeRecords(gather{cur: pending, n: len(pending)})
+	}
+	if flushWatchdog != nil && !flushWatchdog.Stop() {
+		s.timedOut.Store(true)
 	}
 	s.mu.Lock()
 	if s.flushing && !s.wdlSet {
@@ -344,6 +381,7 @@ func (c *Conn) runStartSchedule(s *startShaping) error {
 		if err := s.received(typ, payload); err != nil {
 			return err
 		}
+		c.credentialIn(s)
 	}
 	// The server sends what is left of the credential right after the
 	// schedule, ahead of any application data.
@@ -361,6 +399,7 @@ func (c *Conn) runStartSchedule(s *startShaping) error {
 		if err := s.received(typ, payload); err != nil {
 			return err
 		}
+		c.credentialIn(s)
 	}
 	return nil
 }
@@ -419,12 +458,27 @@ func (s *startShaping) received(typ byte, payload []byte) error {
 			return err
 		}
 		if cred != nil {
+			// Signalled by credentialIn.
 			s.cred = cred
-			s.credOnce.Do(func() { close(s.credReady) })
 		}
 		return nil
 	default:
 		return errMalformed
+	}
+}
+
+// credentialIn tells Client once the credential has arrived. The opening's
+// deadline bounded the wait for it: that is cleared first, so no read of the
+// schedule's waits under it once the credential is in, and startTimeout
+// bounds the rest.
+func (c *Conn) credentialIn(s *startShaping) {
+	if s.client && s.cred != nil {
+		s.credOnce.Do(func() {
+			// Clearing fails only on a closed socket, whose next read fails
+			// anyway, or one that takes no deadlines and so has none to clear.
+			_ = c.raw.SetDeadline(time.Time{})
+			close(s.credReady)
+		})
 	}
 }
 
@@ -515,6 +569,7 @@ func (s *startShaping) awaitDelivery() bool {
 	deadline := time.Now().Add(startCloseWait)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closing = true
 	for (len(s.out) > 0 || len(s.hs) > 0 || s.inflight || s.flushing) && s.err == nil {
 		if !s.waitLocked(until(deadline)) {
 			return false
@@ -548,8 +603,11 @@ func (c *Conn) writeDuringStart(s *startShaping, src gather) (int, error) {
 	taken := 0
 	s.mu.Lock()
 	for s.running && src.n > 0 {
-		if s.err != nil {
+		if s.err != nil || s.closing {
 			err := s.err
+			if err == nil {
+				err = net.ErrClosed
+			}
 			s.mu.Unlock()
 			return taken, err
 		}
@@ -593,10 +651,13 @@ func (c *Conn) writeDuringStart(s *startShaping, src gather) (int, error) {
 	s.mu.Unlock()
 	s.order.Lock()
 	s.order.Unlock()
-	if !s.flushed.Load() {
-		s.mu.Lock()
-		err := s.err
-		s.mu.Unlock()
+	s.mu.Lock()
+	err, closing := s.err, s.closing
+	s.mu.Unlock()
+	if !s.flushed.Load() || err != nil || closing {
+		if err == nil {
+			err = net.ErrClosed
+		}
 		return taken, err
 	}
 	n, err := c.writeRecords(src)

@@ -284,12 +284,15 @@ func TestStartPlanStaysInRange(t *testing.T) {
 	var seed [32]byte
 	// A server packet first, one too small and one too large: brought into
 	// range after startTries draws.
-	got := startPlan(fixedModel{-100, 5, 5000, -30}, seed)
+	got, err := startPlan(fixedModel{-100, 5, 5000, -30}, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if want := []int{100, startRecordOverhead, startMaxPacket, -30}; !slices.Equal(got, want) {
 		t.Fatalf("plan %v, want %v", got, want)
 	}
-	if got := startPlan(fixedModel{}, seed); len(got) != 0 {
-		t.Fatalf("plan from an empty draw %v", got)
+	if got, err := startPlan(fixedModel{}, seed); err == nil {
+		t.Fatalf("plan %v from a model that draws nothing", got)
 	}
 }
 
@@ -366,16 +369,28 @@ func TestStartShapingFailsWhenThePeerStops(t *testing.T) {
 	// send twice before it answers, and the client's expects an answer after
 	// once: each waits for the other.
 	srvDone := make(chan struct{})
+	srvConn := make(chan net.Conn, 1)
 	// Server reads startTimeout, so it must return before the deferred
 	// restore runs.
-	defer func() { ln.Close(); <-srvDone }()
+	defer func() {
+		ln.Close()
+		<-srvDone
+		select {
+		case c := <-srvConn:
+			c.Close()
+		default:
+		}
+	}()
 	go func() {
 		defer close(srvDone)
 		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		Server(c, ServerConfig{TicketKey: k, Cover: cover, MaxAge: time.Hour,
+		srvConn <- c
+		// The server's watchdog cannot close its socket, so the client's
+		// is the one that ends the test.
+		Server(noCloseConn{c}, ServerConfig{TicketKey: k, Cover: cover, MaxAge: time.Hour,
 			Replay: NewReplayCache(16, time.Hour), StartShaping: fixedModel{100, 100, -200}, StartMode: StartSchedule})
 	}()
 	raw, err := net.Dial("tcp", ln.Addr().String())
@@ -689,7 +704,10 @@ func TestStartPlanFromTheShippedModelCoversEveryPosition(t *testing.T) {
 	for i := range 200 {
 		var seed [32]byte
 		seed[0], seed[1] = byte(i), byte(i>>8)
-		records := startPlan(m, seed)
+		records, err := startPlan(m, seed)
+		if err != nil {
+			t.Fatal(err)
+		}
 		packets := 0
 		for _, r := range records {
 			// A record spans whole packets: full ones and the one after.
@@ -697,6 +715,9 @@ func TestStartPlanFromTheShippedModelCoversEveryPosition(t *testing.T) {
 		}
 		if packets < startPackets/2 || abs(records[0]) < startRecordOverhead || records[0] < 0 {
 			t.Fatalf("plan %v", records)
+		}
+		if n := len(m.Schedule(mrand.New(mrand.NewChaCha8(seed)), startPackets, true)); n != startPackets {
+			t.Fatalf("the shipped model draws %d packets, want %d", n, startPackets)
 		}
 	}
 }
@@ -1142,5 +1163,98 @@ func TestStartShapingWaitReportsAnUnchangedDeadline(t *testing.T) {
 	defer s.mu.Unlock()
 	if s.waitLocked(until(time.Now().Add(20 * time.Millisecond))) {
 		t.Fatal("a wait woken by its own deadline did not report it")
+	}
+}
+
+type noCloseConn struct{ net.Conn }
+
+func (noCloseConn) Close() error { return nil }
+
+func TestStartShapingWriteOnceCloseHasBegunFails(t *testing.T) {
+	s := &startShaping{running: true}
+	s.cond = sync.NewCond(&s.mu)
+	if !s.awaitDelivery() {
+		t.Fatal("awaitDelivery gave up with nothing queued")
+	}
+	// Close has found the queue empty: a Write now must not queue data it
+	// will not wait for.
+	n, err := (&Conn{}).writeDuringStart(s, gather{cur: []byte("x"), n: 1})
+	if n != 0 || !errors.Is(err, net.ErrClosed) || len(s.out) != 0 {
+		t.Fatalf("Write took %d with %v and queued %d, want net.ErrClosed and nothing queued", n, err, len(s.out))
+	}
+}
+
+func TestStartShapingRejectsAModelThatDrawsNothing(t *testing.T) {
+	cover := mustCover(t, "www.cloudflare.com")
+	k := ticketKey(t)
+	cred, err := k.Issue(7, cover.TicketLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The client fails before it sends anything.
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	_, _, err = Client(a, ClientConfig{Pool: pool(t), Cover: cover, Credential: cred,
+		StartShaping: shapingmodel.Model(""), StartMode: StartSchedule})
+	if err == nil || !strings.Contains(err.Error(), "draws no packets") {
+		t.Fatalf("Client returned %v, want the empty model rejected", err)
+	}
+	// The server fails before it spends the ticket: the same ticket then
+	// opens a well configured server.
+	replay := NewReplayCache(16, time.Hour)
+	open := func(m StartModel) error {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		errs := make(chan error, 1)
+		go func() {
+			// The server's schedule still owes the client its credential
+			// when Server returns: its end stays open until the test's.
+			_, err := Server(b, ServerConfig{TicketKey: k, Cover: cover, MaxAge: time.Hour,
+				Replay: replay, StartShaping: m, StartMode: StartSchedule})
+			if err != nil {
+				b.Close()
+			}
+			errs <- err
+		}()
+		_, _, cerr := Client(a, ClientConfig{Pool: pool(t), Cover: cover, Credential: cred,
+			StartShaping: fixedModel{100, -200}, StartMode: StartSchedule})
+		if err := <-errs; err != nil {
+			return err
+		}
+		return cerr
+	}
+	if err := open(shapingmodel.Model("")); err == nil || !strings.Contains(err.Error(), "draws no packets") {
+		t.Fatalf("Server returned %v, want the empty model rejected", err)
+	}
+	if err := open(fixedModel{100, -200}); err != nil {
+		t.Fatalf("the ticket no longer opens after the rejected attempt: %v", err)
+	}
+}
+
+func TestStartShapingWriteAfterTheFlushOnceCloseHasBegunFails(t *testing.T) {
+	s := &startShaping{closing: true}
+	s.cond = sync.NewCond(&s.mu)
+	s.flushed.Store(true)
+	// The Conn is empty: reaching the record layer would panic.
+	n, err := (&Conn{}).writeDuringStart(s, gather{cur: []byte("x"), n: 1})
+	if n != 0 || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Write took %d with %v, want net.ErrClosed", n, err)
+	}
+}
+
+func TestStartSizesAZeroDrawContinuationIsNotPadded(t *testing.T) {
+	// A full-size packet, then nothing drawn for the next: the record carries
+	// the rest of the data unpadded.
+	s := newStartSizes(fixedModel{startMaxPacket}, [32]byte{}, true)
+	overhead := startRecordOverhead - recordHeaderLen - 1
+	available := startMaxPacket - startRecordOverhead + 4
+	take, padTo, ok := s.next(available, overhead)
+	if !ok || take != available {
+		t.Fatalf("next took %d of %d (ok %v)", take, available, ok)
+	}
+	if wire := padTo + recordHeaderLen + overhead; wire != startMaxPacket+4 {
+		t.Fatalf("record is %d bytes on the wire, want %d", wire, startMaxPacket+4)
 	}
 }

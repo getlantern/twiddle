@@ -67,8 +67,13 @@ which splits them into the model's sizes, 73%.
 the first 43 packets after the handshake, the distribution of its size and
 direction given the packet before it. It keeps 95% of each position's
 probability mass, which scored better than 99% at half the size (118.6 against
-121.6 over all 43 positions, sampled at 300 flows). `go generate` rebuilds
-`tls.bin` from CenKL's published files byte for byte. The model is passed in as
+121.6 over all 43 positions, sampled at 300 flows). It is built in two
+steps: `go run ./shapingmodel/cmd/shapingmodel -hist hist.bin -model
+model_assumptions.json -out shapingmodel/tls.bin.gz` turns CenKL's published
+files into `tls.bin.gz`, and `go generate ./shapingmodel` packs that into
+`tls.bin`. Packing is reproducible byte for byte; the gzip of the first step
+is too with the same Go release, and its contents with any. To update the
+model, rerun the first step: the second only repacks what is checked in. The model is passed in as
 a `StartModel`, so binaries that never shape do not link it.
 
 ## StartSchedule
@@ -159,9 +164,10 @@ from a local server, 30 samples per transport interleaved in rounds:
   opening a connection moves about 28 KB downstream in those round trips,
   where TCP alone would be well into slow start.
 - Up to `startGrace` of delay per scheduled record that finds nothing queued.
-- `Client` returns once the credential has arrived, as before, so the
-  connection it returns always has its successor in hand: an outbound holding
-  a single ticket can never be left with none. The credential now rides the
+- `Client` returns once the credential has arrived, as before, so a
+  connection it returns always has its successor in hand. A failed opening
+  can still leave an outbound without a usable ticket, also as before: the
+  server spends the presented ticket before it sends the successor. The credential now rides the
   server's scheduled records, though, and when those are small it needs more
   than one server turn, each a round trip. Over 20,000 draws, 78.6% of
   connections returned with no extra round trip, 12.1% with one, 3.1% with

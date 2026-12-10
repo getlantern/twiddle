@@ -174,3 +174,34 @@ func TestDecodeQuantizersRejectsMismatchedBins(t *testing.T) {
 		t.Fatal("a bin with more values than counts was accepted")
 	}
 }
+
+func TestDecodeQuantizersRejectsBadLookupsAndCounts(t *testing.T) {
+	for name, quantizer := range map[string]string{
+		"lookup past the bins": `{"lookup": [0, 1], "bins": [{"values": [100], "counts": [1]}]}`,
+		"count past u32":       `{"lookup": [0], "bins": [{"values": [100, 120], "counts": [4294967296, 1]}]}`,
+		"size past the range":  `{"lookup": [0], "bins": [{"values": [70000], "counts": [1]}]}`,
+	} {
+		model := `{"markov_order": 1, "quantizer": {"PerPacket": [{
+			"direction": {"quantization": "Identity"},
+			"size": {"quantization": {"Empirical": ` + quantizer + `}}
+		}]}}`
+		if _, err := decodeQuantizers([]byte(model), 1); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestDecodeProfileRejectsOverflowsAndHugeCounts(t *testing.T) {
+	for name, b := range map[string][]byte{
+		// One histogram claiming more entries than there are bytes.
+		"huge entry count": {1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f},
+		// No histograms, and a Markov order of 2^32+1.
+		"order past u32": {0, 0x81, 0x80, 0x80, 0x80, 0x10},
+		// No histograms, and a varint whose tenth byte has excess bits.
+		"varint past 64 bits": {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
+	} {
+		if _, err := decodeProfile(b); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

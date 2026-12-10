@@ -2,6 +2,7 @@ package shapingmodel
 
 import (
 	"encoding/binary"
+	"math/rand/v2"
 	"os"
 	"strings"
 	"testing"
@@ -48,5 +49,16 @@ func BenchmarkOpen(b *testing.B) {
 		if _, err := Open(data); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestAModelNotFromOpenDrawsNothing(t *testing.T) {
+	var m Model
+	rng := rand.New(rand.NewChaCha8([32]byte{}))
+	if got := m.Schedule(rng, 43, true); len(got) != 0 {
+		t.Fatalf("Schedule drew %v", got)
+	}
+	if got := m.Next(rng, 0, 0, true); got != 0 {
+		t.Fatalf("Next drew %d", got)
 	}
 }

@@ -102,7 +102,13 @@ func (s *startSizes) next(available, overhead int) (take, padTo int, ok bool) {
 				n = available - (wire - startRecordOverhead)
 			}
 		}
-		n = min(max(n, startRecordOverhead), startMaxPacket)
+		// A record's first packet carries its header and tag; one that
+		// continues it need not.
+		lo := startRecordOverhead
+		if wire > 0 {
+			lo = 1
+		}
+		n = min(max(n, lo), startMaxPacket)
 		wire += n
 		s.observe(n, s.client)
 		if n < startMaxPacket || wire-startRecordOverhead >= available || wire+startMaxPacket > startMaxRecord {

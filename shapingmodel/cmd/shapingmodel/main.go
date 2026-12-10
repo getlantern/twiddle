@@ -25,6 +25,7 @@ import (
 	"log"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 
@@ -73,7 +74,7 @@ func main() {
 	zw, _ := gzip.NewWriterLevel(&gz, gzip.BestCompression)
 	zw.Write(raw)
 	zw.Close()
-	if err := os.WriteFile(*out, gz.Bytes(), 0o644); err != nil {
+	if err := writeFile(*out, gz.Bytes()); err != nil {
 		log.Fatal(err)
 	}
 	log.Printf("wrote %s: %d bytes (%d before gzip)", *out, gz.Len(), len(raw))
@@ -89,7 +90,33 @@ func packFile(input, output string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(output, data, 0o644)
+	return writeFile(output, data)
+}
+
+// writeFile replaces path with data, mode 0644, only once data is written and
+// synced in full, so a failed write leaves the previous model in place.
+func writeFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(f.Name(), 0o644)
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		os.Remove(f.Name())
+	}
+	return err
 }
 
 // build decodes a CenKL TrafficProfile and its model assumptions and
@@ -169,11 +196,23 @@ func (d *decoder) varint() (uint64, error) {
 		}
 		c := d.b[d.pos]
 		d.pos++
+		if shift == 63 && c > 1 {
+			return 0, fmt.Errorf("varint overflows 64 bits at offset %d", d.pos)
+		}
 		v |= uint64(c&0x7f) << shift
 		if c < 0x80 {
 			return v, nil
 		}
 	}
+}
+
+// u32 decodes a varint that must fit a Rust u32.
+func (d *decoder) u32() (uint32, error) {
+	v, err := d.varint()
+	if err == nil && v > math.MaxUint32 {
+		err = fmt.Errorf("%d overflows u32 at offset %d", v, d.pos)
+	}
+	return uint32(v), err
 }
 
 // featureValue decodes CenKL's FeatureValue: Masked (0) or Bin(u32) (1).
@@ -186,8 +225,8 @@ func (d *decoder) featureValue() (uint32, bool, error) {
 	case 0:
 		return 0, false, nil
 	case 1:
-		v, err := d.varint()
-		return uint32(v), true, err
+		v, err := d.u32()
+		return v, true, err
 	}
 	return 0, false, fmt.Errorf("FeatureValue tag %d at offset %d", tag, d.pos)
 }
@@ -208,6 +247,10 @@ func (d *decoder) projection() (projection, error) {
 	if !okd || !oks {
 		return projection{}, fmt.Errorf("masked direction or size at offset %d", d.pos)
 	}
+	// SZSM packs an outcome as a direction bit over a 15-bit size.
+	if dir > 1 || size >= maxSize {
+		return projection{}, fmt.Errorf("direction %d or size %d out of range at offset %d", dir, size, d.pos)
+	}
 	return projection{dir, size}, nil
 }
 
@@ -226,11 +269,19 @@ func decodeProfile(b []byte) (*profile, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Each entry takes at least a byte: a larger count is truncated data,
+		// and must not reach make.
+		if entries > uint64(len(d.b)-d.pos) {
+			return nil, errShort
+		}
 		h := histogram{counts: make([]entry, 0, entries)}
 		for j := uint64(0); j < entries; j++ {
 			l, err := d.varint()
 			if err != nil {
 				return nil, err
+			}
+			if l > uint64(len(d.b)-d.pos) {
+				return nil, errShort
 			}
 			seq := make([]projection, l)
 			for k := range seq {
@@ -259,11 +310,9 @@ func decodeProfile(b []byte) (*profile, error) {
 		}
 		p.hists = append(p.hists, h)
 	}
-	mo, err := d.varint()
-	if err != nil {
+	if p.markovOrder, err = d.u32(); err != nil {
 		return nil, err
 	}
-	p.markovOrder = uint32(mo)
 	if d.pos != len(d.b) {
 		return nil, fmt.Errorf("%d bytes left after the profile", len(d.b)-d.pos)
 	}
@@ -326,6 +375,27 @@ func decodeQuantizers(b []byte, wantOrder uint32) ([]sizeQuantizer, error) {
 		for k, b := range e.Empirical.Bins {
 			if len(b.Values) != len(b.Counts) {
 				return nil, fmt.Errorf("position %d bin %d: %d values but %d counts", i, k, len(b.Values), len(b.Counts))
+			}
+			if len(b.Values) > math.MaxUint16 {
+				return nil, fmt.Errorf("position %d bin %d: %d values", i, k, len(b.Values))
+			}
+			for _, v := range b.Values {
+				if v < 0 || v >= maxSize {
+					return nil, fmt.Errorf("position %d bin %d: size %d out of range", i, k, v)
+				}
+			}
+			for _, c := range b.Counts {
+				if c > math.MaxUint32 {
+					return nil, fmt.Errorf("position %d bin %d: count %d does not fit SZSM's u32", i, k, c)
+				}
+			}
+		}
+		if len(e.Empirical.Bins) > math.MaxUint16 {
+			return nil, fmt.Errorf("position %d: %d bins", i, len(e.Empirical.Bins))
+		}
+		for k, b := range e.Empirical.Lookup {
+			if int(b) >= len(e.Empirical.Bins) {
+				return nil, fmt.Errorf("position %d: size %d looks up bin %d of %d", i, k, b, len(e.Empirical.Bins))
 			}
 		}
 		qs = append(qs, sizeQuantizer{lookup: e.Empirical.Lookup, bins: e.Empirical.Bins})

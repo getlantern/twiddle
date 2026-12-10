@@ -66,6 +66,20 @@ func Open(data string) (Model, error) {
 	return model, nil
 }
 
+// positions is how many packet positions m models, 0 for a Model without the
+// packed header, such as an empty one, or too short to hold its position
+// directory. Only Open validates the rest.
+func (m Model) positions() int {
+	if len(m) < headerSize || string(m[:len(magic)]) != magic {
+		return 0
+	}
+	n := int(m[len(magic)])
+	if len(m) < headerSize+4*positionFields*n {
+		return 0
+	}
+	return n
+}
+
 func u16(data string) uint16 {
 	_ = data[1]
 	return uint16(data[0]) | uint16(data[1])<<8
@@ -147,7 +161,7 @@ func sample(data string, offset int, rng *rand.Rand) (uint16, bool) {
 
 // Schedule draws signed packet sizes, positive for client to server.
 func (m Model) Schedule(rng *rand.Rand, n int, clientFirst bool) []int {
-	n = min(n, int(m[len(magic)]))
+	n = min(n, m.positions())
 	sched := make([]int, 0, n)
 	var prevDir, prevSize int
 	for i := range n {
@@ -192,7 +206,7 @@ const nextTries = 64
 // for the previous packet nor its fallback yields an outcome in that
 // direction within nextTries draws: real TLS rarely sends that way there.
 func (m Model) Next(rng *rand.Rand, i, prev int, client bool) int {
-	if i < 0 || i >= int(m[len(magic)]) {
+	if i < 0 || i >= m.positions() {
 		return 0
 	}
 	p := m.position(i)

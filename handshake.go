@@ -105,6 +105,9 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 	if err := cfg.StartMode.check(); err != nil {
 		return nil, nil, err
 	}
+	if err := checkStartModel(cfg.StartShaping, cfg.StartMode); err != nil {
+		return nil, nil, err
+	}
 	if len(cfg.Credential.Ticket) != cfg.Cover.TicketLen {
 		return nil, nil, fmt.Errorf("twiddle: credential ticket length %d does not match cover %d", len(cfg.Credential.Ticket), cfg.Cover.TicketLen)
 	}
@@ -261,15 +264,18 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 			return nil, nil, err
 		}
 	case cfg.StartShaping != nil:
-		conn.startSchedule(startPlan(cfg.StartShaping, sess.StartSeed), true, nil)
+		plan, err := startPlan(cfg.StartShaping, sess.StartSeed)
+		if err != nil {
+			return nil, nil, err
+		}
+		conn.startSchedule(plan, true, nil)
 		if next, err = conn.start.credential(); err != nil {
 			// The schedule failed, and has closed raw: its goroutine was
 			// still using it.
 			return nil, nil, err
 		}
-		// The caller's deadline for the opening has bounded the wait for
-		// the credential. The schedule goes on under startTimeout.
-		raw.SetDeadline(time.Time{})
+		// The schedule cleared the caller's deadline for the opening when
+		// the credential arrived, and goes on under startTimeout.
 		conn.start.handedOut.Store(true)
 	default:
 		if next, err = readTickets(conn); err != nil {
@@ -336,6 +342,11 @@ func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 	}
 	if err != nil {
 		return nil, ErrNotOurs
+	}
+	// Checked only for a client that has authenticated, so probes do not pay
+	// for it, and before its ticket is spent.
+	if err := checkStartModel(cfg.StartShaping, cfg.StartMode); err != nil {
+		return nil, err
 	}
 	if !cfg.Replay.Consume(res.ClientID, res.Issued, ticket) {
 		return nil, ErrNotOurs
@@ -414,7 +425,11 @@ func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 		}
 		return conn, nil
 	case cfg.StartShaping != nil:
-		conn.startSchedule(startPlan(cfg.StartShaping, sess.StartSeed), false, credentialStream(next))
+		plan, err := startPlan(cfg.StartShaping, sess.StartSeed)
+		if err != nil {
+			return nil, err
+		}
+		conn.startSchedule(plan, false, credentialStream(next))
 		return conn, nil
 	}
 	if err := writeTickets(conn, next); err != nil {
