@@ -265,6 +265,8 @@ type Conn struct {
 	// start runs the start-shaping schedule, when the connection has one. Set
 	// before the connection is handed out and never changed.
 	start *startShaping
+	// sizes shapes the first packets' sizes under StartSizes. Set like start.
+	sizes *startSizes
 }
 
 // FullHandshake reports whether this connection opened with a full handshake
@@ -426,19 +428,37 @@ func (g gather) appendTo(b []byte) []byte {
 // flush segments data through the shaper, seals every resulting record into
 // one buffer, and writes it with as few socket writes as writeBatch allows.
 func (c *Conn) flush(data *gather) error {
+	return c.flushAs(contentAppData, data)
+}
+
+// flushAs is flush for records of content type typ.
+//
+// Under StartSizes the first records are sized by it instead of the shaper,
+// and each goes to the socket on its own, so that TCP sends it as the packets
+// it was sized as rather than packing it with the next.
+func (c *Conn) flushAs(typ byte, data *gather) error {
 	c.wireMu.Lock()
 	defer c.wireMu.Unlock()
 	bp := sealPool.Get().(*[]byte)
 	out := (*bp)[:0]
 	defer func() { *bp = out[:0]; sealPool.Put(bp) }()
 	for data.n > 0 {
-		take, padTo := nextRecord(c.shaper, data.n, c.afterMax)
-		if take <= 0 || take > data.n {
-			take = data.n
+		var take, padTo int
+		shaped := false
+		if c.sizes != nil {
+			take, padTo, shaped = c.sizes.next(data.n, c.send.Overhead())
 		}
-		out = c.appendRecord(out, contentAppData, data, take, padTo)
-		c.afterMax = innerLen(take, padTo) == maxInner
-		if len(out) >= writeBatch || data.n == 0 {
+		if !shaped {
+			take, padTo = nextRecord(c.shaper, data.n, c.afterMax)
+			if take <= 0 || take > data.n {
+				take = data.n
+			}
+		}
+		// A shaped record may carry nothing: a drawn packet the size of the
+		// record overhead has no room, and goes out as padding alone.
+		out = c.appendRecord(out, typ, data, take, padTo)
+		c.afterMax = !shaped && innerLen(take, padTo) == maxInner
+		if shaped || len(out) >= writeBatch || data.n == 0 {
 			if _, err := c.raw.Write(out); err != nil {
 				return err
 			}
@@ -553,6 +573,9 @@ func (c *Conn) readHeader() (int, error) {
 	n := int(binary.BigEndian.Uint16(c.recvHdr[3:5]))
 	if n > maxCiphertext || n < c.recv.Overhead() {
 		return 0, fmt.Errorf("twiddle: implausible record length %d", n)
+	}
+	if c.sizes != nil {
+		c.sizes.received(recordHeaderLen + n)
 	}
 	return n, nil
 }

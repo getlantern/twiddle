@@ -21,8 +21,20 @@ type fixedModel []int
 
 func (m fixedModel) Schedule(*mrand.Rand, int, bool) []int { return slices.Clone(m) }
 
+// Next is packet i if it goes in the direction asked for.
+func (m fixedModel) Next(_ *mrand.Rand, i, _ int, client bool) int {
+	if i >= len(m) || (m[i] > 0) != client {
+		return 0
+	}
+	return abs(m[i])
+}
+
 // randomModel draws from rng, so two ends agree only if they seed it alike.
 type randomModel struct{}
+
+func (randomModel) Next(rng *mrand.Rand, _, _ int, _ bool) int {
+	return startRecordOverhead + rng.IntN(startMaxPacket-startRecordOverhead+1)
+}
 
 func (randomModel) Schedule(rng *mrand.Rand, n int, clientFirst bool) []int {
 	p := make([]int, n)
@@ -45,6 +57,12 @@ type startEnds struct {
 
 // startPair opens a connection whose ends use the given models.
 func startPair(t *testing.T, clientModel, serverModel StartModel) (*startEnds, error) {
+	t.Helper()
+	return startPairIn(t, StartSchedule, clientModel, serverModel)
+}
+
+// startPairIn is startPair in mode.
+func startPairIn(t *testing.T, mode StartMode, clientModel, serverModel StartModel) (*startEnds, error) {
 	t.Helper()
 	cover := mustCover(t, "www.cloudflare.com")
 	k := ticketKey(t)
@@ -72,7 +90,7 @@ func startPair(t *testing.T, clientModel, serverModel StartModel) (*startEnds, e
 		spy := &spyConn{Conn: c}
 		sc, err := Server(spy, ServerConfig{
 			TicketKey: k, Cover: cover, MaxAge: time.Hour,
-			Replay: NewReplayCache(16, time.Hour), StartShaping: serverModel,
+			Replay: NewReplayCache(16, time.Hour), StartShaping: serverModel, StartMode: mode,
 		})
 		srv <- result{sc, spy, err}
 	}()
@@ -82,7 +100,7 @@ func startPair(t *testing.T, clientModel, serverModel StartModel) (*startEnds, e
 	}
 	spy := &spyConn{Conn: raw}
 	cc, next, err := Client(spy, ClientConfig{
-		Pool: pool(t), Cover: cover, Credential: cred, StartShaping: clientModel,
+		Pool: pool(t), Cover: cover, Credential: cred, StartShaping: clientModel, StartMode: mode,
 	})
 	r := <-srv
 	e := &startEnds{client: cc, server: r.conn, next: next, cred: cred,
@@ -347,7 +365,7 @@ func TestStartShapingFailsWhenThePeerStops(t *testing.T) {
 			return
 		}
 		Server(c, ServerConfig{TicketKey: k, Cover: cover, MaxAge: time.Hour,
-			Replay: NewReplayCache(16, time.Hour), StartShaping: fixedModel{100, 100, -200}})
+			Replay: NewReplayCache(16, time.Hour), StartShaping: fixedModel{100, 100, -200}, StartMode: StartSchedule})
 	}()
 	raw, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
@@ -357,7 +375,7 @@ func TestStartShapingFailsWhenThePeerStops(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		_, _, err := Client(raw, ClientConfig{Pool: pool(t), Cover: cover, Credential: cred,
-			StartShaping: fixedModel{100, -200, 100}})
+			StartShaping: fixedModel{100, -200, 100}, StartMode: StartSchedule})
 		done <- err
 	}()
 	select {
@@ -451,7 +469,7 @@ func TestStartShapingClearingADeadlineReachesTheSocket(t *testing.T) {
 		// handed out, while the schedule still runs.
 		c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
 		sc, err := Server(c, ServerConfig{TicketKey: k, Cover: cover, MaxAge: time.Hour,
-			Replay: NewReplayCache(16, time.Hour), StartShaping: longModel})
+			Replay: NewReplayCache(16, time.Hour), StartShaping: longModel, StartMode: StartSchedule})
 		if err != nil {
 			c.Close()
 			srv <- nil
@@ -465,7 +483,7 @@ func TestStartShapingClearingADeadlineReachesTheSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	cc, _, err := Client(raw, ClientConfig{Pool: pool(t), Cover: cover, Credential: cred, StartShaping: longModel})
+	cc, _, err := Client(raw, ClientConfig{Pool: pool(t), Cover: cover, Credential: cred, StartShaping: longModel, StartMode: StartSchedule})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,7 +581,7 @@ func stalledServer(t *testing.T) *Conn {
 	hellos := pool(t)
 	go func() {
 		defer close(clientDone)
-		Client(stall, ClientConfig{Pool: hellos, Cover: cover, Credential: cred, StartShaping: model})
+		Client(stall, ClientConfig{Pool: hellos, Cover: cover, Credential: cred, StartShaping: model, StartMode: StartSchedule})
 	}()
 	c, err := ln.Accept()
 	if err != nil {
@@ -571,7 +589,7 @@ func stalledServer(t *testing.T) *Conn {
 	}
 	t.Cleanup(func() { c.Close() })
 	sc, err := Server(c, ServerConfig{TicketKey: k, Cover: cover, MaxAge: time.Hour,
-		Replay: NewReplayCache(16, time.Hour), StartShaping: model})
+		Replay: NewReplayCache(16, time.Hour), StartShaping: model, StartMode: StartSchedule})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,5 +665,114 @@ func TestStartPlanFromTheShippedModelCoversEveryPosition(t *testing.T) {
 		if packets < startPackets/2 || abs(records[0]) < startRecordOverhead || records[0] < 0 {
 			t.Fatalf("plan %v", records)
 		}
+	}
+}
+
+func TestStartSizesCarriesDataBothWays(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		model StartModel
+	}{
+		{"fixed", fixedModel{-400, 150, -1448, -1448, -300, 60}},
+		{"random", randomModel{}},
+		{"shapingmodel", defaultModel(t)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, err := startPairIn(t, StartSizes, tc.model, tc.model)
+			if err != nil || e.serverErr != nil {
+				t.Fatalf("client %v, server %v", err, e.serverErr)
+			}
+			if _, _, _, err := e.key.Open(e.next.Ticket); err != nil {
+				t.Fatalf("rotated ticket does not open: %v", err)
+			}
+			if _, _, _, err := e.key.Open(e.next.FullTicket); err != nil {
+				t.Fatalf("rotated full ticket does not open: %v", err)
+			}
+			up := make([]byte, 200_000)
+			down := make([]byte, 300_000)
+			rand.Read(up)
+			rand.Read(down)
+			go func() {
+				e.client.Write(up[:10])
+				e.client.Write(up[10:])
+			}()
+			go func() { e.server.WriteBuffers(down[:5], down[5:]) }()
+			gotUp := make([]byte, len(up))
+			if _, err := io.ReadFull(e.server, gotUp); err != nil {
+				t.Fatalf("server read: %v", err)
+			}
+			gotDown := make([]byte, len(down))
+			if _, err := io.ReadFull(e.client, gotDown); err != nil {
+				t.Fatalf("client read: %v", err)
+			}
+			if !bytes.Equal(gotUp, up) || !bytes.Equal(gotDown, down) {
+				t.Fatal("data corrupted")
+			}
+		})
+	}
+}
+
+func TestStartSizesSizesEachPacketFromTheModel(t *testing.T) {
+	model := fixedModel{-400, 150, -1448, -1448, -300}
+	e, err := startPairIn(t, StartSizes, model, model)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	// The credential, in the server's first packet, then the client's.
+	if _, err := e.client.Write(make([]byte, 10)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(e.server, make([]byte, 10)); err != nil {
+		t.Fatal(err)
+	}
+	// Then a run of two full packets and 300 bytes, as one record, and what
+	// is left past the model's packets, unpadded.
+	if _, err := e.server.Write(make([]byte, 5000)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(e.client, make([]byte, 5000)); err != nil {
+		t.Fatal(err)
+	}
+	after := 2 + len(mustCover(t, "www.cloudflare.com").ResumedRemainder)
+	sw := e.serverSpy.snapshot()[after:]
+	if want := []int{400, 1448 + 1448 + 300}; len(sw) < 3 || !slices.Equal(sw[:2], want) {
+		t.Fatalf("server records after the opening %v, want %v and then the rest", sw, want)
+	}
+	if rest := 5000 - (1448 + 1448 + 300 - startRecordOverhead); sw[2] != rest+startRecordOverhead {
+		t.Fatalf("record after the model's packets is %d, want %d unpadded", sw[2], rest+startRecordOverhead)
+	}
+	cw := e.clientSpy.snapshot()[3:]
+	if len(cw) < 1 || cw[0] != 150 {
+		t.Fatalf("client records after the opening %v, want 150 first", cw)
+	}
+}
+
+func TestStartSizesAnEmptyRecordCarriesNothing(t *testing.T) {
+	// The server's second packet has no room for payload.
+	model := fixedModel{-400, -startRecordOverhead, -500}
+	e, err := startPairIn(t, StartSizes, model, model)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	payload := make([]byte, 40_000)
+	rand.Read(payload)
+	go e.server.Write(payload)
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(e.client, got); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("client read %v", err)
+	}
+	after := 2 + len(mustCover(t, "www.cloudflare.com").ResumedRemainder)
+	if sw := e.serverSpy.snapshot()[after:]; len(sw) < 3 || sw[1] != startRecordOverhead || sw[2] != 500 {
+		t.Fatalf("server records after the opening %v, want 400, %d, 500, ...", sw, startRecordOverhead)
+	}
+}
+
+func TestStartSizesEndsThatDoNotBothUseItFail(t *testing.T) {
+	model := fixedModel{-400, 150, -1448}
+	if _, err := startPairIn(t, StartSizes, model, nil); err == nil {
+		t.Fatal("a StartSizes client opened against a server without start shaping")
+	}
+	if e, err := startPairIn(t, StartSizes, nil, model); err == nil && e.serverErr == nil {
+		t.Fatal("a client without start shaping opened against a StartSizes server")
 	}
 }

@@ -3,8 +3,9 @@
 The first records after the opening are the cheapest place to watch a tunnel.
 They come at a fixed point in every connection, before any user behaviour has
 had a chance to vary them, and before them nothing is encrypted with keys the
-observer cannot predict the size of. `StartShaping` replaces them with packets
-drawn from a model of real TLS, the way samizdat does.
+observer cannot predict the size of. `StartShaping` shapes them on a model of
+real TLS, in one of two modes (`StartMode`): `StartSchedule`, the closer match,
+or `StartSizes`, the cheaper one.
 
 ## The measurement
 
@@ -38,9 +39,19 @@ the browsing shaper sees: rotation bypasses it, and a 35-byte write gets a
 Removing the ticket records alone scored 37.0 / 95.5 / 154.6: they are one
 cause, not the cause.
 
-## The design
+## The model
 
-Both ends draw a schedule of `startPackets` (10) signed packet sizes from the
+`shapingmodel` is CenKL's pruned order-1 Markov model of real TLS: for each of
+the first 43 packets after the handshake, the distribution of its size and
+direction given the packet before it. It keeps 95% of each position's
+probability mass, which scored better than 99% at half the size (118.6 against
+121.6 over all 43 positions, sampled at 300 flows). `go generate` rebuilds
+`tls.bin` from CenKL's published files byte for byte. The model is passed in as
+a `StartModel`, so binaries that never shape do not link it.
+
+## StartSchedule
+
+Both ends draw a schedule of `startPackets` (43) signed packet sizes from the
 model, seeded with `Session.StartSeed`, a secret derived alongside the traffic
 keys. The draws never cross the wire, and every connection's differ.
 
@@ -61,43 +72,71 @@ keys. The draws never cross the wire, and every connection's differ.
   of its own, and the client parses the credential across as many records as
   it spans. What does not fit follows the schedule, ahead of any application
   data. For the cloudflare cover the credential is 356 bytes, and over 20,000
-  draws from samizdat's model it fit in the server's first scheduled packet
-  58% of the time and within the schedule 88% of the time.
+  draws it fit in the server's first scheduled packet 59.8% of the time and
+  within the schedule 98.6% of the time.
 - **After the schedule,** queued data goes out through the `Shaper`, and
   reads and writes pass straight through. The schedule runs on its own
-  goroutine, bounded by `startTimeout` (30 s), and is gone after the first few
-  round trips.
+  goroutine, bounded by `startTimeout` (30 s).
 
-The model is supplied by the caller as a `StartModel`, so twiddle itself stays
-free of dependencies. lantern-box passes samizdat's, which is CenKL's pruned
-order-1 Markov model: the binary carries one copy for both transports.
+## StartSizes
+
+Each end follows the packets it sees, sent and received, through the model's
+43 positions. When it sends, it draws the packet's size from the model given
+the direction it is actually going and the packet before it, and pads or
+splits what is being sent to that size. A drawn full-size packet runs on into
+the next draw, as one record, while there is more to send. Where real TLS
+rarely sends in that direction at that point, the model has nothing to draw,
+and the record goes out unpadded.
+
+Nothing waits: every write goes out at once, in its own direction. The ends
+need no shared schedule, since the receiver only strips padding, so they cannot
+fall out of step. The credential goes out first, as handshake-type records
+sized like any other. Directions are left to the traffic itself, which is what
+this mode gives up: in a simulation that kept the directions of 352 real
+twiddle flows and redrew their sizes this way, it scored 141.0 over 43
+positions (ideal splitting) to 151.9 (padding only), against 162.3 for twiddle
+and an expected ~119 for `StartSchedule`.
 
 ## Compatibility
 
-Start shaping changes the wire, and both ends must agree, through their
-provisioned config, as they already must on the cover profile. lantern-box
-exposes it as a separate protocol type, `twiddle2`, so the bandit can compare it
-with `twiddle` as two arms. The model's draws are part of the protocol: a model
-that draws differently needs a new type.
+Start shaping changes the wire, and both ends must agree on the model and the
+mode, through their provisioned config, as they already must on the cover
+profile. lantern-box exposes it as a separate protocol type, `twiddle2`, with
+the mode as an option, so the bandit can compare twiddle and each mode as
+separate tracks. The model's draws are part of the protocol: a model that draws
+differently needs a new type.
 
 ## Costs
 
+Both modes:
+
 - One HKDF expansion per connection for the seed.
-- One goroutine per connection for the schedule's few round trips.
-- The schedule's bytes, once per connection: 4.8 KB on average over 20,000
-  draws from samizdat's model, 1.9 KB from the client and 2.8 KB from the
-  server. That is the padding when nothing is queued; data riding the
-  schedule replaces padding byte for byte.
+- Padding, once per connection. Data that is queued replaces padding byte for
+  byte.
+
+`StartSizes` costs nothing else: no waiting, no goroutine, no change to when
+anything is sent. Its padding came to 6.7 KB (ideal splitting) to 14.3 KB
+(padding only) per connection in the simulation above.
+
+`StartSchedule` also costs:
+
+- One goroutine per connection while the schedule runs.
+- The schedule's bytes: 40 KB on average over 20,000 draws, 12.1 KB from the
+  client and 28.0 KB from the server.
+- Throughput while it runs. The schedule averages 9.6 turns, and until it ends
+  a side sends only what its scheduled packets carry, so a large transfer
+  opening a connection moves about 28 KB downstream in those round trips,
+  where TCP alone would be well into slow start.
 - Up to `startGrace` of delay per scheduled record that finds nothing queued.
 - `Client` returns once the credential has arrived, as before, so the
   connection it returns always has its successor in hand: an outbound holding
   a single ticket can never be left with none. The credential now rides the
   server's scheduled records, though, and when those are small it needs more
-  than one server turn, each a round trip. Over 20,000 draws from samizdat's
-  model, 80.5% of connections returned with no extra round trip, 12.6% with
-  one, 4.3% with two and 2.6% with three or four: 0.27 on average. Before
-  `Client` returns, the client's turns send padding at once rather than
-  waiting `startGrace`, since nothing can have been written yet.
+  than one server turn, each a round trip. Over 20,000 draws, 78.6% of
+  connections returned with no extra round trip, 12.1% with one, 3.1% with
+  two, 4.5% with three to five and 1.8% with six or more: 0.47 on average.
+  Before `Client` returns, the client's turns send padding at once rather
+  than waiting `startGrace`, since nothing can have been written yet.
 - `Close` during the schedule waits, at most `startCloseWait` (5 s), for it
   to deliver what Writes queued, so a write followed by a close is not lost.
   With nothing queued it does not wait, and if the peer has not taken the

@@ -178,3 +178,48 @@ func (m Model) Schedule(rng *rand.Rand, n int, clientFirst bool) []int {
 	}
 	return sched
 }
+
+// nextTries bounds how many outcomes Next draws from each table looking for
+// one in the direction asked for.
+const nextTries = 64
+
+// Next draws the size of packet i, given that it goes from the client if
+// client, and given the packet before it: its signed size, positive from the
+// client, or 0 for none. It draws from the same tables as Schedule, keeping
+// only outcomes in the direction asked for.
+//
+// It returns 0 when the model has no position i, or when neither the table
+// for the previous packet nor its fallback yields an outcome in that
+// direction within nextTries draws: real TLS rarely sends that way there.
+func (m Model) Next(rng *rand.Rand, i, prev int, client bool) int {
+	if i < 0 || i >= int(m[len(magic)]) {
+		return 0
+	}
+	p := m.position(i)
+	want, prevDir, prevSize := uint16(0), 0, -prev
+	if client {
+		want = 1
+	}
+	if prev > 0 {
+		prevDir, prevSize = 1, prev
+	}
+	row, fallback := p.field(first), p.field(fallbackServer+prevDir)
+	switch {
+	case i == 0 && client:
+		row, fallback = p.field(firstClient), p.field(fallbackFirstClient)
+	case i > 0:
+		row = p.row(prevDir, prevSize)
+	}
+	for _, table := range []int{row, fallback} {
+		for range nextTries {
+			outcome, ok := sample(p.data, table, rng)
+			if !ok {
+				break
+			}
+			if outcome>>15 == want {
+				return max(1, p.size(rng, outcome&0x7fff))
+			}
+		}
+	}
+	return 0
+}

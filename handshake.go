@@ -57,9 +57,10 @@ type ClientConfig struct {
 	Contacts *ContactMemory
 	Shaper   Shaper
 	// StartShaping, when set, shapes the connection's first packets after the
-	// opening on a schedule drawn from it. The server must use the same model:
-	// see StartModel.
+	// opening on draws from it, in StartMode. The server must use the same
+	// model and mode: see StartModel.
 	StartShaping StartModel
+	StartMode    StartMode
 }
 
 // ServerConfig is what an egress needs to accept one.
@@ -73,9 +74,10 @@ type ServerConfig struct {
 	// It must be shared by every Server call using this TicketKey.
 	Replay *ReplayCache
 	Shaper Shaper
-	// StartShaping is ClientConfig.StartShaping, and the client must use the
-	// same model.
+	// StartShaping and StartMode are ClientConfig's, and the client must use
+	// the same.
 	StartShaping StartModel
+	StartMode    StartMode
 }
 
 // Client opens a twiddle connection over raw.
@@ -239,10 +241,16 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 
 	// NewSessionTicket arrives after both Finisheds, matching real TLS 1.3
 	// timing. Rotating inside the opening burst was how the credential padded
-	// that burst to the wrong size. With start shaping, the schedule's records
-	// carry it instead.
+	// that burst to the wrong size. With start shaping, shaped records carry it
+	// instead.
 	var next *Credential
-	if cfg.StartShaping != nil {
+	switch {
+	case cfg.StartShaping != nil && cfg.StartMode == StartSizes:
+		conn.sizes = newStartSizes(cfg.StartShaping, sess.StartSeed, true)
+		if next, err = readCredentialStream(conn, startSizesTag(sess.StartSeed)); err != nil {
+			return nil, nil, err
+		}
+	case cfg.StartShaping != nil:
 		conn.startSchedule(startPlan(cfg.StartShaping, sess.StartSeed), true, nil)
 		if next, err = conn.start.credential(); err != nil {
 			// The schedule failed, and has closed raw: its goroutine was
@@ -250,8 +258,10 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 			return nil, nil, err
 		}
 		conn.start.handedOut.Store(true)
-	} else if next, err = readTickets(conn); err != nil {
-		return nil, nil, err
+	default:
+		if next, err = readTickets(conn); err != nil {
+			return nil, nil, err
+		}
 	}
 	// Recorded only now, with the opening complete. A full handshake that
 	// failed established no relationship for a later resumption to continue, so
@@ -379,7 +389,15 @@ func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.StartShaping != nil {
+	switch {
+	case cfg.StartShaping != nil && cfg.StartMode == StartSizes:
+		conn.sizes = newStartSizes(cfg.StartShaping, sess.StartSeed, false)
+		cs := append(startSizesTag(sess.StartSeed), credentialStream(next)...)
+		if err := conn.flushAs(contentHandshake, &gather{cur: cs, n: len(cs)}); err != nil {
+			return nil, err
+		}
+		return conn, nil
+	case cfg.StartShaping != nil:
 		conn.startSchedule(startPlan(cfg.StartShaping, sess.StartSeed), false, credentialStream(next))
 		return conn, nil
 	}

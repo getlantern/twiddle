@@ -2,6 +2,7 @@ package twiddle
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -52,8 +53,14 @@ import (
 type StartModel interface {
 	// Schedule draws n signed packet sizes, positive for client to server,
 	// from rng. Sizes count the record header and are at most startMaxPacket.
-	// clientFirst asks for a first packet from the client.
+	// clientFirst asks for a first packet from the client. StartSchedule uses
+	// it.
 	Schedule(rng *rand.Rand, n int, clientFirst bool) []int
+	// Next draws the size of packet i, going from the client if client,
+	// given the signed size of the packet before it, or 0 for none. It
+	// returns 0 when it has nothing to draw in that direction. StartSizes
+	// uses it.
+	Next(rng *rand.Rand, i, prev int, client bool) int
 }
 
 const (
@@ -606,4 +613,42 @@ func parseCredentialStream(b []byte) (*Credential, error) {
 	}
 	copy(cred.PSK[:], b[2+tl:head])
 	return cred, nil
+}
+
+// startSizesTag opens the server's credential under StartSizes. A StartSizes
+// client accepts records of any size, and twiddle's ticket records carry the
+// same fields as a credentialStream, so without it such a client would work
+// with a server that does not shape, and a misprovisioned pair would go
+// unnoticed.
+func startSizesTag(seed [32]byte) []byte {
+	sum := sha256.Sum256(append([]byte("twiddle start sizes"), seed[:]...))
+	return sum[:startSizesTagLen]
+}
+
+const startSizesTagLen = 8
+
+// readCredentialStream reads the next credential as tag and then a
+// credentialStream, across as many handshake records as they span.
+func readCredentialStream(c *Conn, tag []byte) (*Credential, error) {
+	var b []byte
+	for {
+		typ, payload, err := c.consumeRecord()
+		if err != nil {
+			return nil, err
+		}
+		if typ != contentHandshake {
+			return nil, errMalformed
+		}
+		b = append(b, payload...)
+		if len(b) < len(tag) {
+			continue
+		}
+		if !bytes.Equal(b[:len(tag)], tag) {
+			return nil, errors.New("twiddle: peer does not shape its start the same way")
+		}
+		cred, err := parseCredentialStream(b[len(tag):])
+		if err != nil || cred != nil {
+			return cred, err
+		}
+	}
 }
