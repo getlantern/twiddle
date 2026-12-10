@@ -88,10 +88,16 @@ func startPairIn(t *testing.T, mode StartMode, clientModel, serverModel StartMod
 			return
 		}
 		spy := &spyConn{Conn: c}
+		if startHooks.beforeServer != nil {
+			startHooks.beforeServer(c)
+		}
 		sc, err := Server(spy, ServerConfig{
 			TicketKey: k, Cover: cover, MaxAge: time.Hour,
 			Replay: NewReplayCache(16, time.Hour), StartShaping: serverModel, StartMode: mode,
 		})
+		if err == nil && startHooks.afterServer != nil {
+			startHooks.afterServer(sc)
+		}
 		srv <- result{sc, spy, err}
 	}()
 	raw, err := net.Dial("tcp", ln.Addr().String())
@@ -596,12 +602,33 @@ func stalledServer(t *testing.T) *Conn {
 	return sc
 }
 
-func TestStartShapingCloseWithNothingQueuedDoesNotWaitForAStalledPeer(t *testing.T) {
+// A server's credential counts as queued until its schedule has sent it, so
+// this needs one that has: Client returning means it arrived.
+func TestStartShapingCloseWithNothingQueuedDoesNotWaitForTheSchedule(t *testing.T) {
+	slowSchedule(t)
+	var model fixedModel
+	for range 4 {
+		model = append(model, longModel...)
+	}
+	e, err := startPair(t, model, model)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	start := time.Now()
+	e.server.Close()
+	if d := time.Since(start); d > 300*time.Millisecond {
+		t.Fatalf("Close took %v with nothing queued", d)
+	}
+}
+
+func TestStartShapingCloseWaitsBoundedlyForTheCredential(t *testing.T) {
+	defer func(d time.Duration) { startCloseWait = d }(startCloseWait)
+	startCloseWait = 200 * time.Millisecond
 	sc := stalledServer(t)
 	start := time.Now()
 	sc.Close()
-	if d := time.Since(start); d > time.Second {
-		t.Fatalf("Close took %v with nothing queued", d)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Close took %v against a stalled peer", d)
 	}
 }
 
@@ -774,5 +801,160 @@ func TestStartSizesEndsThatDoNotBothUseItFail(t *testing.T) {
 	}
 	if e, err := startPairIn(t, StartSizes, nil, model); err == nil && e.serverErr == nil {
 		t.Fatal("a client without start shaping opened against a StartSizes server")
+	}
+}
+
+// startHooks run around Server in startPair, when set. setStartHooks resets
+// them when the test ends.
+var startHooks struct {
+	beforeServer func(net.Conn)
+	afterServer  func(*Conn)
+}
+
+func setStartHooks(t *testing.T, before func(net.Conn), after func(*Conn)) {
+	t.Helper()
+	startHooks.beforeServer, startHooks.afterServer = before, after
+	t.Cleanup(func() { startHooks.beforeServer, startHooks.afterServer = nil, nil })
+}
+
+func TestStartShapingServerCloseStillDeliversTheCredential(t *testing.T) {
+	// Small server packets, so the credential needs many server turns.
+	model := fixedModel{100, -60, 100, -60, 100, -60, 100, -60, 100, -60, 100, -60,
+		100, -60, 100, -60, 100, -60, 100, -60, 100, -60, 100, -60}
+	setStartHooks(t, nil, func(sc *Conn) { sc.Close() })
+	e, err := startPair(t, model, model)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	if _, _, _, err := e.key.Open(e.next.Ticket); err != nil {
+		t.Fatalf("rotated ticket does not open: %v", err)
+	}
+}
+
+func TestStartSizesDirectionsDrawApart(t *testing.T) {
+	var seed [32]byte
+	seed[0] = 9
+	c := newStartSizes(randomModel{}, seed, true)
+	s := newStartSizes(randomModel{}, seed, false)
+	same := 0
+	for range 16 {
+		if c.rng.Uint64() == s.rng.Uint64() {
+			same++
+		}
+	}
+	if same > 0 {
+		t.Fatalf("client and server drew %d of 16 values alike", same)
+	}
+}
+
+func TestStartShapingClearsADeadlineSetOnTheSocket(t *testing.T) {
+	slowSchedule(t)
+	model := append(append(fixedModel{}, longModel...), longModel...)
+	setStartHooks(t,
+		func(c net.Conn) { c.SetDeadline(time.Now().Add(150 * time.Millisecond)) },
+		func(sc *Conn) { sc.SetDeadline(time.Time{}) })
+	e, err := startPair(t, model, model)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	go e.client.Write([]byte("ping"))
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(e.server, got); err != nil || string(got) != "ping" {
+		t.Fatalf("server read %q, %v", got, err)
+	}
+	select {
+	case <-e.server.start.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("schedule did not end")
+	}
+	e.server.start.mu.Lock()
+	err = e.server.start.err
+	e.server.start.mu.Unlock()
+	if err != nil {
+		t.Fatalf("schedule failed: %v", err)
+	}
+}
+
+func TestStartShapingWriteDuringTheFlushHonoursItsDeadline(t *testing.T) {
+	slowSchedule(t)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	// Queued during the schedule for a client that never reads it, so the
+	// flush blocks once the schedule ends.
+	if _, err := e.server.Write(make([]byte, 32<<20)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(700 * time.Millisecond)
+	e.server.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	done := make(chan error, 1)
+	go func() { _, err := e.server.Write([]byte("x")); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Write returned %v, want a deadline error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Write ignored its deadline behind the flush")
+	}
+}
+
+func TestUnknownStartModeFails(t *testing.T) {
+	if _, err := startPairIn(t, StartMode(2), longModel, longModel); err == nil {
+		t.Fatal("an unknown StartMode opened")
+	}
+}
+
+func TestStartShapingClientHonoursTheSocketDeadline(t *testing.T) {
+	cover := mustCover(t, "www.cloudflare.com")
+	k := ticketKey(t)
+	cred, err := k.Issue(7, cover.TicketLen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Schedules that wait on each other, as in FailsWhenThePeerStops, under
+	// the default startTimeout: only the client's deadline can end it.
+	srvDone := make(chan struct{})
+	var sc *Conn
+	defer func() {
+		ln.Close()
+		<-srvDone
+		if sc != nil {
+			sc.Close()
+		}
+	}()
+	go func() {
+		defer close(srvDone)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		sc, _ = Server(c, ServerConfig{TicketKey: k, Cover: cover, MaxAge: time.Hour,
+			Replay: NewReplayCache(16, time.Hour), StartShaping: fixedModel{100, 100, -200}, StartMode: StartSchedule})
+	}()
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	raw.SetDeadline(time.Now().Add(300 * time.Millisecond))
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := Client(raw, ClientConfig{Pool: pool(t), Cover: cover, Credential: cred,
+			StartShaping: fixedModel{100, -200, 100}, StartMode: StartSchedule})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("client opened against a stalled schedule")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("client outlived its socket deadline")
 	}
 }

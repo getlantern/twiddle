@@ -713,7 +713,8 @@ func (c *Conn) SetDeadline(t time.Time) error {
 
 // SetReadDeadline applies to Read. While the start-shaping schedule runs, its
 // own reads run without it, bounded by startTimeout instead, and it reaches
-// the socket when the schedule ends.
+// the socket when the schedule ends. The schedule also clears any deadline
+// set on the socket before the opening.
 func (c *Conn) SetReadDeadline(t time.Time) error {
 	if s := c.start; s != nil && !s.rdlApplied.Load() && s.setReadDeadline(t) {
 		return nil

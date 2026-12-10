@@ -59,6 +59,12 @@ type ClientConfig struct {
 	// StartShaping, when set, shapes the connection's first packets after the
 	// opening on draws from it, in StartMode. The server must use the same
 	// model and mode: see StartModel.
+	//
+	// Under StartSchedule, a deadline set on the socket for the opening
+	// bounds Client, including its wait for the next credential, and is then
+	// cleared: startTimeout bounds the rest of the schedule. A deadline meant
+	// to outlast the opening must be set on the returned Conn, which holds it
+	// until the schedule ends.
 	StartShaping StartModel
 	StartMode    StartMode
 }
@@ -75,7 +81,8 @@ type ServerConfig struct {
 	Replay *ReplayCache
 	Shaper Shaper
 	// StartShaping and StartMode are ClientConfig's, and the client must use
-	// the same.
+	// the same. Under StartSchedule, a deadline set on the socket for the opening
+	// is cleared when Server returns.
 	StartShaping StartModel
 	StartMode    StartMode
 }
@@ -94,6 +101,9 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 	}
 	if cfg.Credential == nil {
 		return nil, nil, errors.New("twiddle: missing credential")
+	}
+	if err := cfg.StartMode.check(); err != nil {
+		return nil, nil, err
 	}
 	if len(cfg.Credential.Ticket) != cfg.Cover.TicketLen {
 		return nil, nil, fmt.Errorf("twiddle: credential ticket length %d does not match cover %d", len(cfg.Credential.Ticket), cfg.Cover.TicketLen)
@@ -257,6 +267,9 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 			// still using it.
 			return nil, nil, err
 		}
+		// The caller's deadline for the opening has bounded the wait for
+		// the credential. The schedule goes on under startTimeout.
+		raw.SetDeadline(time.Time{})
 		conn.start.handedOut.Store(true)
 	default:
 		if next, err = readTickets(conn); err != nil {
@@ -282,6 +295,9 @@ func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 	}
 	if cfg.Replay == nil {
 		return nil, errors.New("twiddle: shared replay cache is required")
+	}
+	if err := cfg.StartMode.check(); err != nil {
+		return nil, err
 	}
 	maxAge := cfg.MaxAge
 	if maxAge <= 0 {

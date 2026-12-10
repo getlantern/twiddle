@@ -139,11 +139,16 @@ anything is sent. Its padding came to 6.7 KB (ideal splitting) to 14.3 KB
   than waiting `startGrace`, since nothing can have been written yet.
 - `Close` during the schedule waits, at most `startCloseWait` (5 s), for it
   to deliver what Writes queued, so a write followed by a close is not lost.
-  With nothing queued it does not wait, and if the peer has not taken the
+  A server's credential counts as queued until its schedule has sent it, so a
+  server that closes at once does not cut off the client's rotation. With
+  nothing queued it does not wait, and if the peer has not taken the
   data by then it closes the socket without close_notify, so a peer cannot
   hold `Close`.
+- The schedule clears any deadline left on the socket from the opening, and
+  startTimeout bounds it instead.
 - Deadlines set during the schedule are held. The read deadline reaches the
   socket when the schedule stops reading. The write deadline reaches it once
   the data the schedule left queued is written, since that data's Writes
   have already returned success. That write has its own bound of
-  `startTimeout` from when it starts.
+  `startTimeout` from when it starts, and a Write behind it waits under its
+  own write deadline.

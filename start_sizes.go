@@ -1,6 +1,8 @@
 package twiddle
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"math/rand/v2"
 	"sync"
 )
@@ -23,6 +25,13 @@ const (
 	StartSchedule
 )
 
+func (m StartMode) check() error {
+	if m != StartSizes && m != StartSchedule {
+		return fmt.Errorf("twiddle: unknown StartMode %d", m)
+	}
+	return nil
+}
+
 // startSizes runs StartSizes for one connection. It follows the packets this
 // end sees, sent and received, through the model's positions, and draws the
 // size of each packet it sends.
@@ -37,8 +46,16 @@ type startSizes struct {
 	pos, prev int
 }
 
+// newStartSizes seeds each direction's draws apart: unlike a schedule, they
+// need not be shared, and two ends drawing the same stream would correlate
+// the sizes each sends, which real TLS does not.
 func newStartSizes(m StartModel, seed [32]byte, client bool) *startSizes {
-	return &startSizes{model: m, client: client, rng: rand.New(rand.NewChaCha8(seed))}
+	label := "twiddle start sizes server"
+	if client {
+		label = "twiddle start sizes client"
+	}
+	own := sha256.Sum256(append([]byte(label), seed[:]...))
+	return &startSizes{model: m, client: client, rng: rand.New(rand.NewChaCha8(own))}
 }
 
 // observe advances past a record of wire bytes, sent from the client if

@@ -21,9 +21,10 @@ import (
 // divergence from real TLS matched an unshaped Trojan proxy's. See
 // docs/start-shaping.md.
 //
-// With a StartModel, both ends instead exchange the first startPackets
-// packets on a schedule of sizes and directions drawn from a model of real
-// TLS, as samizdat does:
+// With a StartModel, the first startPackets packets are shaped on a model of
+// real TLS instead, in one of two modes. StartSizes, the zero value, draws
+// only each sent packet's size: see start_sizes.go. StartSchedule, described
+// here, draws sizes and directions, as samizdat does:
 //
 //   - Both ends seed the same sampler with Session.StartSeed, so they draw the
 //     same schedule without sending it. Its first packet is the client's.
@@ -231,6 +232,15 @@ func (c *Conn) startSchedule(records []int, client bool, hs []byte) {
 	s.handedOut.Store(!client)
 	s.cond = sync.NewCond(&s.mu)
 	c.start = s
+	// A deadline the caller set on the socket for the opening would otherwise
+	// bound the schedule's own reads and writes, and SetDeadline on the Conn
+	// could not clear it until the schedule ends. startTimeout bounds the
+	// schedule instead. The opening ends when Server returns, but Client
+	// returns only once the credential has arrived, so on the client the
+	// deadline holds until then: see Client.
+	if !client {
+		c.raw.SetDeadline(time.Time{})
+	}
 	go c.runStart(s)
 }
 
@@ -286,6 +296,7 @@ func (c *Conn) runStart(s *startShaping) {
 		c.raw.SetWriteDeadline(s.wdl)
 	}
 	s.wdlApplied.Store(true)
+	s.cond.Broadcast()
 	s.mu.Unlock()
 	if s.timedOut.Load() {
 		// Closing the socket is how the watchdog ends the schedule, and the
@@ -471,7 +482,9 @@ func (s *startShaping) setWriteDeadline(t time.Time) bool {
 // stall Close by holding the schedule. It reports false if it gave up.
 func (s *startShaping) awaitDelivery() bool {
 	s.mu.Lock()
-	queued := len(s.out) > 0 || s.flushing
+	// hs is the credential, which the server's schedule delivers after
+	// Server has returned: a server that closes at once must not cut it off.
+	queued := len(s.out) > 0 || len(s.hs) > 0 || s.flushing
 	s.mu.Unlock()
 	if !queued {
 		return true
@@ -510,6 +523,15 @@ func (c *Conn) writeDuringStart(s *startShaping, src gather) (int, error) {
 		s.cond.Broadcast()
 		s.mu.Unlock()
 		return src.n, nil
+	}
+	// The schedule has ended, and its flush of what was queued goes first.
+	// Wait for it under the caller's write deadline, which SetWriteDeadline
+	// can still change while it runs.
+	for s.flushing && s.err == nil {
+		if !s.waitLocked(s.wdl) {
+			s.mu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
 	}
 	s.mu.Unlock()
 	s.order.Lock()
