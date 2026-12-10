@@ -39,6 +39,28 @@ the browsing shaper sees: rotation bypasses it, and a 35-byte write gets a
 Removing the ticket records alone scored 37.0 / 95.5 / 154.6: they are one
 cause, not the cause.
 
+## The results
+
+Scores depend on how many packets each flow has: a position fewer flows reach
+is estimated from fewer samples, and scores higher. Every capture ends some
+flows early (only half of twiddle2's reached 43 packets), while the model's
+own samples always have 43. So each transport is compared with the model
+sampled at its own flow lengths: 300 model flows, each cut to the length of a
+captured flow.
+
+| Transport | @10 | @25 | @all (43) | Model at its lengths | Gap |
+|---|---|---|---|---|---|
+| `StartSchedule` | 32.5 | 79.3 | 130.6 | 131.4 | 0 |
+| `StartSizes` | 34.2 | 87.8 | 150.0 | 128.7 | 21.3 |
+| twiddle | 37.0 | 95.6 | 162.3 | 137.2 | 25.1 |
+| Trojan | 36.5 | 91.4 | 164.5 | 151.2 | 13.3 |
+
+`StartSchedule` cannot be told from the model. `StartSizes` closes a sixth of
+twiddle's gap: most of the gap is directions, not sizes. Real TLS sends 35%
+of these packets from the client; through twiddle 65% come from the client,
+mostly the browser's own ClientHellos going up the tunnel, and `StartSizes`,
+which splits them into the model's sizes, 73%.
+
 ## The model
 
 `shapingmodel` is CenKL's pruned order-1 Markov model of real TLS: for each of
@@ -92,10 +114,8 @@ Nothing waits: every write goes out at once, in its own direction. The ends
 need no shared schedule, since the receiver only strips padding, so they cannot
 fall out of step. The credential goes out first, as handshake-type records
 sized like any other. Directions are left to the traffic itself, which is what
-this mode gives up: in a simulation that kept the directions of 352 real
-twiddle flows and redrew their sizes this way, it scored 141.0 over 43
-positions (ideal splitting) to 151.9 (padding only), against 162.3 for twiddle
-and an expected ~119 for `StartSchedule`.
+this mode gives up, and they turn out to be most of the difference: see the
+results above.
 
 ## Compatibility
 
@@ -115,8 +135,19 @@ Both modes:
   byte.
 
 `StartSizes` costs nothing else: no waiting, no goroutine, no change to when
-anything is sent. Its padding came to 6.7 KB (ideal splitting) to 14.3 KB
-(padding only) per connection in the simulation above.
+anything is sent.
+
+Measured on the same testbed, each sample a fresh tunnel and one 1 MB fetch
+from a local server, 30 samples per transport interleaved in rounds:
+
+| Transport | First byte, median / p90 | 1 MB, median / p90 |
+|---|---|---|
+| twiddle | 0.49 / 0.71 s | 3.17 / 3.70 s |
+| `StartSizes` | 0.66 / 0.78 s | 3.21 / 3.77 s |
+| `StartSchedule` | 0.88 / 1.31 s | 3.43 / 4.05 s |
+
+`StartSchedule` adds about 0.4 s to a fresh tunnel's first byte and 0.26 s
+(8%) to a 1 MB fetch. It is paid once per tunnel, not per request.
 
 `StartSchedule` also costs:
 
