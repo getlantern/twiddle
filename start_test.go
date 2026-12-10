@@ -1258,3 +1258,56 @@ func TestStartSizesAZeroDrawContinuationIsNotPadded(t *testing.T) {
 		t.Fatalf("record is %d bytes on the wire, want %d", wire, startMaxPacket+4)
 	}
 }
+
+func TestStartShapingWritesTakeTurnsWhole(t *testing.T) {
+	// Another Write holds the turn during the schedule, with room to queue:
+	// this one must take nothing until the other is done. After the flush,
+	// see TestStartShapingATurnWaitAfterTheFlushIgnoresTheStaleDeadline.
+	s := &startShaping{running: true}
+	s.cond = sync.NewCond(&s.mu)
+	s.writing.Store(true)
+	s.wdl = time.Now().Add(50 * time.Millisecond)
+	n, err := (&Conn{start: s}).write(gather{cur: []byte("b"), n: 1})
+	if n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) || len(s.out) != 0 {
+		t.Fatalf("Write took %d with %v and queued %d, want to wait its turn", n, err, len(s.out))
+	}
+}
+
+func TestStartShapingATurnWaitAfterTheFlushIgnoresTheStaleDeadline(t *testing.T) {
+	// After the flush SetWriteDeadline goes to the socket and wdl, here long
+	// past, no longer follows it: a Write waiting its turn must not time out
+	// on it.
+	s := &startShaping{wdl: time.Now().Add(-time.Hour)}
+	s.cond = sync.NewCond(&s.mu)
+	s.flushed.Store(true)
+	s.wdlApplied.Store(true)
+	s.writing.Store(true)
+	res := make(chan error, 1)
+	go func() {
+		_, err := (&Conn{start: s}).write(gather{cur: []byte("b"), n: 1})
+		res <- err
+	}()
+	select {
+	case err := <-res:
+		t.Fatalf("Write returned %v while another held the turn", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	sentinel := errors.New("turn handed over")
+	s.mu.Lock()
+	s.writing.Store(false)
+	s.err = sentinel
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	if err := <-res; !errors.Is(err, sentinel) {
+		t.Fatalf("Write returned %v after its turn came, want %v", err, sentinel)
+	}
+}
+
+func TestStartShapingAnEmptyWriteDoesNotWaitItsTurn(t *testing.T) {
+	s := &startShaping{running: true}
+	s.cond = sync.NewCond(&s.mu)
+	s.writing.Store(true)
+	if n, err := (&Conn{start: s}).write(gather{}); n != 0 || err != nil {
+		t.Fatalf("empty Write returned %d, %v", n, err)
+	}
+}

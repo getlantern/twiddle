@@ -343,7 +343,9 @@ func (c *Conn) WriteBuffers(bufs ...[]byte) (int, error) {
 }
 
 func (c *Conn) write(src gather) (int, error) {
-	if s := c.start; s != nil && !s.flushed.Load() {
+	// A Write still taking its turn there may have queued part of its data
+	// before the schedule ended, so later ones wait their turn behind it.
+	if s := c.start; s != nil && (!s.flushed.Load() || s.writing.Load()) {
 		return c.writeDuringStart(s, src)
 	}
 	return c.writeRecords(src)
@@ -351,16 +353,24 @@ func (c *Conn) write(src gather) (int, error) {
 
 // writeRecords is write without the start-shaping schedule.
 func (c *Conn) writeRecords(src gather) (int, error) {
+	return c.writeRecordsThen(src, nil)
+}
+
+// writeRecordsThen is writeRecords, calling inLine, if not nil, once src's
+// place on the wire is fixed: any later writeRecords goes out after it.
+func (c *Conn) writeRecordsThen(src gather, inLine func()) (int, error) {
 	total := src.n
 	c.wmu.Lock()
 	if c.werr != nil {
 		err := c.werr
 		c.wmu.Unlock()
+		callIf(inLine)
 		return 0, err
 	}
 	if c.flushing {
 		c.wbuf = src.appendTo(c.wbuf)
 		c.wmu.Unlock()
+		callIf(inLine)
 		return total, nil
 	}
 	c.flushing = true
@@ -370,6 +380,8 @@ func (c *Conn) writeRecords(src gather) (int, error) {
 	var spare []byte
 	for data.n > 0 {
 		c.wmu.Unlock()
+		callIf(inLine)
+		inLine = nil
 		err := c.flush(&data)
 		c.wmu.Lock()
 		if err != nil {
@@ -394,6 +406,12 @@ func (c *Conn) writeRecords(src gather) (int, error) {
 	c.flushing = false
 	c.wmu.Unlock()
 	return total, nil
+}
+
+func callIf(f func()) {
+	if f != nil {
+		f()
+	}
 }
 
 // gather reads a payload that may span several slices: cur first, then each

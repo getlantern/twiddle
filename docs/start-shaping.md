@@ -175,7 +175,9 @@ from a local server, 30 samples per transport interleaved in rounds:
   Before `Client` returns, the client's turns send padding at once rather
   than waiting `startGrace`, since nothing can have been written yet.
 - Writes during the schedule queue at most `startMaxQueued` (1 MiB); a
-  larger Write waits for room under its write deadline.
+  larger Write waits for room under its write deadline. Concurrent Writes
+  take turns, each whole, so one waiting for room cannot be split by
+  another, including across the end of the schedule.
 - `Close` during the schedule waits, at most `startCloseWait` (5 s), for it
   to write what Writes queued, including a record it is writing, so a write
   followed by a close is not lost. A server's credential counts as queued

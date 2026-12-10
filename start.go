@@ -202,6 +202,11 @@ type startShaping struct {
 	// closing is set once Close starts waiting for delivery: Writes from
 	// then on fail, so none can queue data after Close has checked the queue.
 	closing bool
+	// writing is held by one Write at a time, from before it queues anything
+	// until all of it is taken, so that Writes waiting for room or for the
+	// schedule to end cannot interleave. Set and cleared under mu; read
+	// without it to route a Write here.
+	writing atomic.Bool
 	err     error
 	out     []byte // queued by Write
 	hs      []byte // the server's credential stream, sent ahead of out
@@ -599,9 +604,61 @@ func (s *startShaping) close() (running bool) {
 // startMaxQueued at a time, waiting for room under the write deadline. Once
 // the schedule has ended, it waits for what was queued to be written and then
 // writes the rest of src. On an error it returns how much of src it took.
+// Writes take turns, each whole, waiting for their turn under their own
+// write deadline. Turns are not given in arrival order, as concurrent Writes
+// on a net.Conn have none. A turn ends once the rest of its Write has its place in
+// line in writeRecords, so later Writes join that flush as usual.
 func (c *Conn) writeDuringStart(s *startShaping, src gather) (int, error) {
-	taken := 0
+	if src.n == 0 {
+		return 0, nil
+	}
 	s.mu.Lock()
+	for s.writing.Load() {
+		if s.err != nil || s.closing {
+			err := s.err
+			if err == nil {
+				err = net.ErrClosed
+			}
+			s.mu.Unlock()
+			return 0, err
+		}
+		if !s.waitLocked(s.turnDeadline) {
+			s.mu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
+	}
+	s.writing.Store(true)
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.writing.Store(false)
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		})
+	}
+	defer release()
+	return c.queueDuringStart(s, src, release)
+}
+
+// turnDeadline is the deadline for a Write waiting its turn. Once the
+// schedule has flushed, SetWriteDeadline goes to the socket and wdl stops
+// following it, so the wait has none of its own. It needs none: by then the
+// Write holding the turn holds it only until the rest of it is in line in
+// writeRecordsThen, which hands the turn over before it writes to the
+// socket. s.mu must be held.
+func (s *startShaping) turnDeadline() time.Time {
+	if s.wdlApplied.Load() {
+		return time.Time{}
+	}
+	return s.wdl
+}
+
+// queueDuringStart is writeDuringStart's turn. It is called with s.mu held
+// and returns with it released, calling release once src's remainder is in
+// line to be written.
+func (c *Conn) queueDuringStart(s *startShaping, src gather, release func()) (int, error) {
+	taken := 0
 	for s.running && src.n > 0 {
 		if s.err != nil || s.closing {
 			err := s.err
@@ -660,7 +717,7 @@ func (c *Conn) writeDuringStart(s *startShaping, src gather) (int, error) {
 		}
 		return taken, err
 	}
-	n, err := c.writeRecords(src)
+	n, err := c.writeRecordsThen(src, release)
 	return taken + n, err
 }
 
