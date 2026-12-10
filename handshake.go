@@ -56,6 +56,17 @@ type ClientConfig struct {
 	// until one has been probed.
 	Contacts *ContactMemory
 	Shaper   Shaper
+	// StartShaping, when set, shapes the connection's first packets after the
+	// opening on draws from it, in StartMode. The server must use the same
+	// model and mode: see StartModel.
+	//
+	// Under StartSchedule, a deadline set on the socket for the opening
+	// bounds Client, including its wait for the next credential, and is then
+	// cleared: startTimeout bounds the rest of the schedule. A deadline meant
+	// to outlast the opening must be set on the returned Conn, which holds it
+	// until the schedule ends.
+	StartShaping StartModel
+	StartMode    StartMode
 }
 
 // ServerConfig is what an egress needs to accept one.
@@ -69,6 +80,11 @@ type ServerConfig struct {
 	// It must be shared by every Server call using this TicketKey.
 	Replay *ReplayCache
 	Shaper Shaper
+	// StartShaping and StartMode are ClientConfig's, and the client must use
+	// the same. Under StartSchedule, a deadline set on the socket for the opening
+	// is cleared when Server returns.
+	StartShaping StartModel
+	StartMode    StartMode
 }
 
 // Client opens a twiddle connection over raw.
@@ -85,6 +101,12 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 	}
 	if cfg.Credential == nil {
 		return nil, nil, errors.New("twiddle: missing credential")
+	}
+	if err := cfg.StartMode.check(); err != nil {
+		return nil, nil, err
+	}
+	if err := checkStartModel(cfg.StartShaping, cfg.StartMode); err != nil {
+		return nil, nil, err
 	}
 	if len(cfg.Credential.Ticket) != cfg.Cover.TicketLen {
 		return nil, nil, fmt.Errorf("twiddle: credential ticket length %d does not match cover %d", len(cfg.Credential.Ticket), cfg.Cover.TicketLen)
@@ -232,10 +254,33 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 
 	// NewSessionTicket arrives after both Finisheds, matching real TLS 1.3
 	// timing. Rotating inside the opening burst was how the credential padded
-	// that burst to the wrong size.
-	next, err := readTickets(conn)
-	if err != nil {
-		return nil, nil, err
+	// that burst to the wrong size. With start shaping, shaped records carry it
+	// instead.
+	var next *Credential
+	switch {
+	case cfg.StartShaping != nil && cfg.StartMode == StartSizes:
+		conn.sizes = newStartSizes(cfg.StartShaping, sess.StartSeed, true)
+		if next, err = readCredentialStream(conn, startSizesTag(sess.StartSeed)); err != nil {
+			return nil, nil, err
+		}
+	case cfg.StartShaping != nil:
+		plan, err := startPlan(cfg.StartShaping, sess.StartSeed)
+		if err != nil {
+			return nil, nil, err
+		}
+		conn.startSchedule(plan, true, nil)
+		if next, err = conn.start.credential(); err != nil {
+			// The schedule failed, and has closed raw: its goroutine was
+			// still using it.
+			return nil, nil, err
+		}
+		// The schedule cleared the caller's deadline for the opening when
+		// the credential arrived, and goes on under startTimeout.
+		conn.start.handedOut.Store(true)
+	default:
+		if next, err = readTickets(conn); err != nil {
+			return nil, nil, err
+		}
 	}
 	// Recorded only now, with the opening complete. A full handshake that
 	// failed established no relationship for a later resumption to continue, so
@@ -256,6 +301,9 @@ func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 	}
 	if cfg.Replay == nil {
 		return nil, errors.New("twiddle: shared replay cache is required")
+	}
+	if err := cfg.StartMode.check(); err != nil {
+		return nil, err
 	}
 	maxAge := cfg.MaxAge
 	if maxAge <= 0 {
@@ -294,6 +342,11 @@ func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 	}
 	if err != nil {
 		return nil, ErrNotOurs
+	}
+	// Checked only for a client that has authenticated, so probes do not pay
+	// for it, and before its ticket is spent.
+	if err := checkStartModel(cfg.StartShaping, cfg.StartMode); err != nil {
+		return nil, err
 	}
 	if !cfg.Replay.Consume(res.ClientID, res.Issued, ticket) {
 		return nil, ErrNotOurs
@@ -362,6 +415,22 @@ func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 	next, err := cfg.TicketKey.Issue(res.ClientID, cfg.Cover.TicketLen)
 	if err != nil {
 		return nil, err
+	}
+	switch {
+	case cfg.StartShaping != nil && cfg.StartMode == StartSizes:
+		conn.sizes = newStartSizes(cfg.StartShaping, sess.StartSeed, false)
+		cs := append(startSizesTag(sess.StartSeed), credentialStream(next)...)
+		if err := conn.flushAs(contentHandshake, &gather{cur: cs, n: len(cs)}); err != nil {
+			return nil, err
+		}
+		return conn, nil
+	case cfg.StartShaping != nil:
+		plan, err := startPlan(cfg.StartShaping, sess.StartSeed)
+		if err != nil {
+			return nil, err
+		}
+		conn.startSchedule(plan, false, credentialStream(next))
+		return conn, nil
 	}
 	if err := writeTickets(conn, next); err != nil {
 		return nil, err

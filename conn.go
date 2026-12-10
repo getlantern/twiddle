@@ -81,6 +81,9 @@ type Keys struct {
 type Session struct {
 	Client, Server Keys
 	Suite          uint16
+	// StartSeed seeds the start-shaping schedule, so both ends draw the same
+	// one without sending it.
+	StartSeed [32]byte
 }
 
 // Transcript binds the opening record payloads in wire order, including the
@@ -166,6 +169,17 @@ func DeriveSession(psk, shared []byte, suite uint16, transcript []byte) (*Sessio
 		d.out.Key = out[:keyLen]
 		copy(d.out.IV[:], out[keyLen:])
 	}
+	var seed []byte
+	var err error
+	if suite == TLS_AES_256_GCM_SHA384 {
+		seed, err = hkdf.Key(sha512.New384, shared, psk, "twiddle start shaping"+transcriptHash, len(s.StartSeed))
+	} else {
+		seed, err = hkdf.Key(sha256.New, shared, psk, "twiddle start shaping"+transcriptHash, len(s.StartSeed))
+	}
+	if err != nil {
+		return nil, err
+	}
+	copy(s.StartSeed[:], seed)
 	return s, nil
 }
 
@@ -247,6 +261,12 @@ type Conn struct {
 	// by Client or Server before the connection is handed out, and read-only
 	// after, so it needs no lock.
 	fullHandshake bool
+
+	// start runs the start-shaping schedule, when the connection has one. Set
+	// before the connection is handed out and never changed.
+	start *startShaping
+	// sizes shapes the first packets' sizes under StartSizes. Set like start.
+	sizes *startSizes
 }
 
 // FullHandshake reports whether this connection opened with a full handshake
@@ -323,16 +343,34 @@ func (c *Conn) WriteBuffers(bufs ...[]byte) (int, error) {
 }
 
 func (c *Conn) write(src gather) (int, error) {
+	// A Write still taking its turn there may have queued part of its data
+	// before the schedule ended, so later ones wait their turn behind it.
+	if s := c.start; s != nil && (!s.flushed.Load() || s.writing.Load()) {
+		return c.writeDuringStart(s, src)
+	}
+	return c.writeRecords(src)
+}
+
+// writeRecords is write without the start-shaping schedule.
+func (c *Conn) writeRecords(src gather) (int, error) {
+	return c.writeRecordsThen(src, nil)
+}
+
+// writeRecordsThen is writeRecords, calling inLine, if not nil, once src's
+// place on the wire is fixed: any later writeRecords goes out after it.
+func (c *Conn) writeRecordsThen(src gather, inLine func()) (int, error) {
 	total := src.n
 	c.wmu.Lock()
 	if c.werr != nil {
 		err := c.werr
 		c.wmu.Unlock()
+		callIf(inLine)
 		return 0, err
 	}
 	if c.flushing {
 		c.wbuf = src.appendTo(c.wbuf)
 		c.wmu.Unlock()
+		callIf(inLine)
 		return total, nil
 	}
 	c.flushing = true
@@ -342,6 +380,8 @@ func (c *Conn) write(src gather) (int, error) {
 	var spare []byte
 	for data.n > 0 {
 		c.wmu.Unlock()
+		callIf(inLine)
+		inLine = nil
 		err := c.flush(&data)
 		c.wmu.Lock()
 		if err != nil {
@@ -366,6 +406,12 @@ func (c *Conn) write(src gather) (int, error) {
 	c.flushing = false
 	c.wmu.Unlock()
 	return total, nil
+}
+
+func callIf(f func()) {
+	if f != nil {
+		f()
+	}
 }
 
 // gather reads a payload that may span several slices: cur first, then each
@@ -400,19 +446,37 @@ func (g gather) appendTo(b []byte) []byte {
 // flush segments data through the shaper, seals every resulting record into
 // one buffer, and writes it with as few socket writes as writeBatch allows.
 func (c *Conn) flush(data *gather) error {
+	return c.flushAs(contentAppData, data)
+}
+
+// flushAs is flush for records of content type typ.
+//
+// Under StartSizes the first records are sized by it instead of the shaper,
+// and each goes to the socket on its own, so that TCP sends it as the packets
+// it was sized as rather than packing it with the next.
+func (c *Conn) flushAs(typ byte, data *gather) error {
 	c.wireMu.Lock()
 	defer c.wireMu.Unlock()
 	bp := sealPool.Get().(*[]byte)
 	out := (*bp)[:0]
 	defer func() { *bp = out[:0]; sealPool.Put(bp) }()
 	for data.n > 0 {
-		take, padTo := nextRecord(c.shaper, data.n, c.afterMax)
-		if take <= 0 || take > data.n {
-			take = data.n
+		var take, padTo int
+		shaped := false
+		if c.sizes != nil {
+			take, padTo, shaped = c.sizes.next(data.n, c.send.Overhead())
 		}
-		out = c.appendRecord(out, contentAppData, data, take, padTo)
-		c.afterMax = innerLen(take, padTo) == maxInner
-		if len(out) >= writeBatch || data.n == 0 {
+		if !shaped {
+			take, padTo = nextRecord(c.shaper, data.n, c.afterMax)
+			if take <= 0 || take > data.n {
+				take = data.n
+			}
+		}
+		// A shaped record may carry nothing: a drawn packet the size of the
+		// record overhead has no room, and goes out as padding alone.
+		out = c.appendRecord(out, typ, data, take, padTo)
+		c.afterMax = !shaped && innerLen(take, padTo) == maxInner
+		if shaped || len(out) >= writeBatch || data.n == 0 {
 			if _, err := c.raw.Write(out); err != nil {
 				return err
 			}
@@ -497,6 +561,19 @@ func (c *Conn) consumeRecord() (typ byte, payload []byte, err error) {
 	return c.openRecord(c.recvHdr[:], make([]byte, n))
 }
 
+// consumeSizedRecord is consumeRecord that also returns the record's length on
+// the wire, header included.
+func (c *Conn) consumeSizedRecord() (typ byte, payload []byte, wire int, err error) {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	n, err := c.readHeader()
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	typ, payload, err = c.openRecord(c.recvHdr[:], make([]byte, n))
+	return typ, payload, recordHeaderLen + n, err
+}
+
 // readPlainRecord reads one unencrypted record, header included, through the
 // connection's read buffer.
 func (c *Conn) readPlainRecord() ([]byte, error) {
@@ -514,6 +591,9 @@ func (c *Conn) readHeader() (int, error) {
 	n := int(binary.BigEndian.Uint16(c.recvHdr[3:5]))
 	if n > maxCiphertext || n < c.recv.Overhead() {
 		return 0, fmt.Errorf("twiddle: implausible record length %d", n)
+	}
+	if c.sizes != nil {
+		c.sizes.received(recordHeaderLen + n)
 	}
 	return n, nil
 }
@@ -549,6 +629,11 @@ func (c *Conn) openRecord(hdr, buf []byte) (byte, []byte, error) {
 // common io.Copy path copies each byte once. Otherwise it is decrypted in a
 // pooled buffer and handed out across as many calls as b needs.
 func (c *Conn) Read(b []byte) (int, error) {
+	if s := c.start; s != nil && !s.readOver.Load() {
+		if n, err, done := c.readDuringStart(s, b); done {
+			return n, err
+		}
+	}
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
 	for len(c.pending) == 0 {
@@ -619,15 +704,54 @@ func (c *Conn) release(bp *[]byte) {
 // Best-effort: if the peer is already gone the write fails, and that is not a
 // reason to fail Close. Once only, because Close may be called twice and a
 // second alert would itself be the anomaly.
+//
+// During the start-shaping schedule Close first waits, at most
+// startCloseWait, for the schedule to write what Writes queued and the
+// credential the server owes, then fails later Writes and wakes Reads. If the
+// peer has not taken it all by then, or the schedule is still running, Close
+// skips close_notify, which would wait behind the schedule's own writes, and
+// closing the socket ends the schedule.
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
+		if s := c.start; s != nil {
+			delivered := s.awaitDelivery()
+			if running := s.close(); !delivered || running {
+				return
+			}
+		}
 		_ = c.writeSized(contentAlert, []byte{alertWarning, alertCloseNotify}, closeNotifyWire)
 	})
 	return c.raw.Close()
 }
 
-func (c *Conn) LocalAddr() net.Addr                { return c.raw.LocalAddr() }
-func (c *Conn) RemoteAddr() net.Addr               { return c.raw.RemoteAddr() }
-func (c *Conn) SetDeadline(t time.Time) error      { return c.raw.SetDeadline(t) }
-func (c *Conn) SetReadDeadline(t time.Time) error  { return c.raw.SetReadDeadline(t) }
-func (c *Conn) SetWriteDeadline(t time.Time) error { return c.raw.SetWriteDeadline(t) }
+func (c *Conn) LocalAddr() net.Addr  { return c.raw.LocalAddr() }
+func (c *Conn) RemoteAddr() net.Addr { return c.raw.RemoteAddr() }
+
+func (c *Conn) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
+}
+
+// SetReadDeadline applies to Read. While the start-shaping schedule runs, its
+// own reads run without it, bounded by startTimeout instead, and it reaches
+// the socket when the schedule ends. The schedule also clears any deadline
+// set on the socket before the opening.
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	if s := c.start; s != nil && !s.rdlApplied.Load() && s.setReadDeadline(t) {
+		return nil
+	}
+	return c.raw.SetReadDeadline(t)
+}
+
+// SetWriteDeadline applies to Write, and is deferred like SetReadDeadline: a
+// Write during the schedule only queues, and the schedule's own writes of
+// what it queued must not fail on the caller's deadline after that Write has
+// already returned success.
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	if s := c.start; s != nil && !s.wdlApplied.Load() && s.setWriteDeadline(t) {
+		return nil
+	}
+	return c.raw.SetWriteDeadline(t)
+}

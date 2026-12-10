@@ -116,6 +116,7 @@ harvest/            capture and measurement tooling
 docs/               design notes, each backed by a measurement log
   ech.md            why the pooled hellos carry GREASE ECH, and what censors do to ECH
   packetisation.md  TCP writes vs QUIC datagrams; Chaos Protection and a future QUIC mode
+  start-shaping.md  the first packets after the opening, drawn from a model of real TLS
   coverprobe/       measure a cover's profile from the live upstream (needs a TLS stack)
 site/               source of twiddle.lantern.io, the byte-by-byte walkthrough
 ```
