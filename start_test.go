@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/getlantern/twiddle/shapingmodel"
 )
 
 // fixedModel draws the same packets every time.
@@ -170,6 +172,7 @@ func TestStartShapingCarriesDataBothWays(t *testing.T) {
 		// Server records too small for the credential, which then follows
 		// the schedule.
 		{"tiny", fixedModel{30, -22, -23, 40, -25, 22, -30, 24, -22, -22}},
+		{"shapingmodel", defaultModel(t)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, err := startPair(t, tc.model, tc.model)
@@ -618,5 +621,31 @@ func TestStartShapingCloseDoesNotHangBehindABlockedFlush(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close hung behind a flush the peer is not reading")
+	}
+}
+
+func defaultModel(t *testing.T) StartModel {
+	t.Helper()
+	m, err := shapingmodel.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestStartPlanFromTheShippedModelCoversEveryPosition(t *testing.T) {
+	m := defaultModel(t)
+	for i := range 200 {
+		var seed [32]byte
+		seed[0], seed[1] = byte(i), byte(i>>8)
+		records := startPlan(m, seed)
+		packets := 0
+		for _, r := range records {
+			// A record spans whole packets: full ones and the one after.
+			packets += (abs(r) + startMaxPacket - 1) / startMaxPacket
+		}
+		if packets < startPackets/2 || abs(records[0]) < startRecordOverhead || records[0] < 0 {
+			t.Fatalf("plan %v", records)
+		}
 	}
 }

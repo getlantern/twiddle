@@ -43,7 +43,7 @@ import (
 // no negotiation on the wire.
 
 // StartModel draws the sizes and directions of a connection's first packets
-// from a model of real TLS. samizdat's shapingmodel.Model, built from CenKL's
+// from a model of real TLS. The model shapingmodel.Default returns, CenKL's
 // size-and-direction model, satisfies it.
 //
 // The model and the way it draws are part of the wire protocol: each end draws
@@ -57,7 +57,10 @@ type StartModel interface {
 }
 
 const (
-	startPackets = 10
+	// startPackets is every position CenKL's model covers. Shaping only the
+	// first 10, as samizdat does, left positions 11 to 43 exactly as unshaped
+	// twiddle had them, and they held most of the divergence from real TLS.
+	startPackets = 43
 	// startMaxPacket is the IPv4 MSS for a 1,500-byte MTU with TCP timestamps,
 	// the largest packet the model draws.
 	startMaxPacket = 1448
