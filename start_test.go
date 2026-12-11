@@ -837,6 +837,26 @@ func TestStartShapingTheFlushHasAFloorRate(t *testing.T) {
 	}
 }
 
+// The ceiling includes startTimeout as well as the size allowance: here the
+// size allowance alone is a second, the transfer takes about 2.6 s, and the
+// ceiling is four.
+func TestStartShapingTheFlushCeilingIncludesTheTimeout(t *testing.T) {
+	slowSchedule(t)
+	startTimeoutFor(t, 3*time.Second)
+	defer func(r int) { startMinFlushRate = r }(startMinFlushRate)
+	startMinFlushRate = startMaxQueued
+	link := slowServerLink(t)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	link().paced.Store(true)
+	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, e.client, startMaxQueued)
+}
+
 // On a socket that refuses deadlines, a flush the peer takes nothing of is
 // ended by the watchdog closing the socket, and Close does not hang behind it.
 func TestStartShapingABlockedFlushWithoutDeadlinesEnds(t *testing.T) {
@@ -878,6 +898,12 @@ func TestStartShapingCloseNotifyIsBounded(t *testing.T) {
 	l.stallAfter.Store(1)
 	done := make(chan struct{})
 	go func() { e.server.Close(); close(done) }()
+	// The bound is Close's own: the caller clearing its write deadline while
+	// the alert is blocked does not lift it.
+	for l.stalls.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	e.server.SetWriteDeadline(time.Time{})
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -1073,7 +1099,9 @@ type slowLink struct {
 	// fill, until the deadline or Close.
 	stallAfter atomic.Int64
 	written    atomic.Int64
-	closed     atomic.Bool
+	// stalls counts the Writes that have stalled.
+	stalls atomic.Int64
+	closed atomic.Bool
 	// noDeadlines makes it refuse deadlines, as some wrapped sockets do.
 	noDeadlines bool
 }
@@ -1106,7 +1134,11 @@ func (l *slowLink) SetDeadline(t time.Time) error {
 }
 
 func (l *slowLink) Write(b []byte) (int, error) {
-	for a := l.stallAfter.Load(); a > 0 && l.written.Load() >= a; a = l.stallAfter.Load() {
+	for counted, a := false, l.stallAfter.Load(); a > 0 && l.written.Load() >= a; a = l.stallAfter.Load() {
+		if !counted {
+			l.stalls.Add(1)
+			counted = true
+		}
 		l.mu.Lock()
 		dl := l.deadline
 		l.mu.Unlock()

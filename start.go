@@ -227,8 +227,9 @@ type startShaping struct {
 	// flushing is true while the schedule writes what it left queued.
 	flushing bool
 	// flushUntil is when the flush fails however it is going: see
-	// startMinFlushRate.
-	flushUntil time.Time
+	// startMinFlushRate, which minFlushRate holds from the schedule's start.
+	flushUntil   time.Time
+	minFlushRate int
 	// inflight is set while the schedule writes a record next took from out
 	// or hs, which awaitDelivery must wait for.
 	inflight bool
@@ -287,14 +288,15 @@ type startShaping struct {
 // stream. It must be called before c is handed out.
 func (c *Conn) startSchedule(records []int, client bool, hs []byte) {
 	s := &startShaping{
-		records:   records,
-		client:    client,
-		grace:     startGrace,
-		timeout:   startTimeout,
-		running:   true,
-		hs:        hs,
-		credReady: make(chan struct{}),
-		done:      make(chan struct{}),
+		records:      records,
+		client:       client,
+		grace:        startGrace,
+		timeout:      startTimeout,
+		minFlushRate: startMinFlushRate,
+		running:      true,
+		hs:           hs,
+		credReady:    make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 	s.handedOut.Store(!client)
 	s.cond = sync.NewCond(&s.mu)
@@ -332,7 +334,7 @@ func (c *Conn) runStart(s *startShaping) {
 	s.out, s.hs = nil, nil
 	s.flushing = len(pending) > 0 || len(hs) > 0
 	queued := len(pending) + len(hs)
-	s.flushUntil = time.Now().Add(s.timeout + time.Duration(queued)*time.Second/time.Duration(startMinFlushRate))
+	s.flushUntil = time.Now().Add(s.timeout + time.Duration(queued)*time.Second/time.Duration(s.minFlushRate))
 	ceiling := s.flushUntil
 	s.running = false
 	if err != nil {
@@ -350,9 +352,9 @@ func (c *Conn) runStart(s *startShaping) {
 		// behind it, with no deadline at all. The deadline is renewed before
 		// each write and whenever a write that timed out had made progress,
 		// so a slow peer that is still taking what Writes queued is not cut
-		// off. A socket does not say when a write last made progress, so one
-		// that takes nothing is cut off after between one and two s.timeout,
-		// and one too slow to finish by ceiling is cut off then.
+		// off before ceiling. A socket does not say when a write last made
+		// progress, so one that takes nothing is cut off after about one to
+		// two s.timeout, or at ceiling if that comes first.
 		next := func() (time.Duration, bool) {
 			left := time.Until(ceiling)
 			return min(s.timeout, left), left > 0
@@ -374,10 +376,9 @@ func (c *Conn) runStart(s *startShaping) {
 			})
 			renew = func() bool {
 				d, ok := next()
-				if ok {
-					flushWatchdog.Reset(d)
-				}
-				return ok
+				// A timer that has already fired is closing the socket:
+				// renewing it would not stop that.
+				return ok && flushWatchdog.Reset(d)
 			}
 		}
 		c.wireMu.Lock()

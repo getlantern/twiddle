@@ -738,7 +738,8 @@ func (c *Conn) release(bp *[]byte) {
 // which would wait behind the schedule's own writes, and closing the socket
 // ends the schedule.
 func (c *Conn) Close() error {
-	forced := false
+	var forced bool
+	var forcedErr error
 	c.closeOnce.Do(func() {
 		if s := c.start; s != nil {
 			delivered := s.awaitDelivery()
@@ -749,16 +750,22 @@ func (c *Conn) Close() error {
 		// Bounded, so a peer that stopped reading cannot hold Close. A timer
 		// that closes the socket rather than a write deadline, which is the
 		// caller's and which it could change meanwhile.
-		t := time.AfterFunc(closeNotifyWait, func() { c.raw.Close() })
+		closed := make(chan struct{})
+		t := time.AfterFunc(closeNotifyWait, func() {
+			forcedErr = c.raw.Close()
+			close(closed)
+		})
 		_ = c.writeSized(contentAlert, []byte{alertWarning, alertCloseNotify}, closeNotifyWire)
-		forced = !t.Stop()
+		if !t.Stop() {
+			<-closed
+			forced = true
+		}
 	})
-	err := c.raw.Close()
 	if forced {
-		// The timer closed it, as this would have.
-		return nil
+		// The timer closed the socket, and its result is Close's.
+		return forcedErr
 	}
-	return err
+	return c.raw.Close()
 }
 
 func (c *Conn) LocalAddr() net.Addr  { return c.raw.LocalAddr() }

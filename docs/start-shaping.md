@@ -195,7 +195,7 @@ from a local server, 30 samples per transport interleaved in rounds:
   lost. It waits at most `startCloseWait` (5 s) for the schedule itself to
   end. Once it has, it waits for the flush of what is left, as closing a TLS
   connection delivers what Write handed the kernel: the flush fails by
-  itself if the peer stops taking it, or falls below its floor rate. Its
+  itself if the peer stops taking it, or at its ceiling (below). Its
   close_notify is bounded too, by `closeNotifyWait` (5 s). A server's credential counts as queued
   until its schedule has sent it, so a server that closes at once does not
   cut off the client's rotation. With nothing queued it does not wait. Later
@@ -210,12 +210,14 @@ from a local server, 30 samples per transport interleaved in rounds:
   the data the schedule left queued is written, since that data's Writes
   have already returned success. Its deadline is `startTimeout`, renewed
   before each write and whenever a write timed out having made progress, so
-  a slow peer that is still taking the data is not cut off. A socket does
-  not say when a write last made progress, so a peer that takes nothing is
-  cut off after between one and two `startTimeout`. On a socket that refuses
+  a slow peer that is still taking the data is not cut off before the
+  flush's ceiling, below. A socket does not say when a write last made
+  progress, so a peer that takes nothing is cut off after about one to two
+  `startTimeout`, or at the ceiling if that comes first. On a socket that refuses
   deadlines a watchdog closes it instead, renewed between writes only. So
   that a peer taking a byte now and then cannot hold it for ever, the flush
-  has `startTimeout` plus a second per `startMinFlushRate` (1 KiB) of what
-  it has to deliver, in all: with `startMaxQueued` queued, about four and
-  three-quarter minutes. A Write behind it waits under its own write
+  has a ceiling of `startTimeout` plus a second per `startMinFlushRate`
+  (1 KiB) of what it has to deliver: with `startMaxQueued` queued, about
+  four and three-quarter minutes. A transfer slower than 1 KiB/s on average
+  still finishes if it fits that. A Write behind it waits under its own write
   deadline.
