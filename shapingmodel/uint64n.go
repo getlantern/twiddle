@@ -11,7 +11,9 @@ import (
 // stream under rng is fixed by its specification (C2SP chacha8rand), but
 // rand.Rand.Uint64N's reduction is not promised to stay the same across
 // releases, so the reduction lives here. It is the one Go 1.22+ uses, so
-// plans drawn with it match those drawn before it.
+// plans drawn with it match those drawn before it. On 32-bit systems Go
+// computes it in 32-bit halves, to the same output, so this matches there
+// too.
 func uint64n(rng *rand.Rand, n uint64) uint64 {
 	if n&(n-1) == 0 {
 		return rng.Uint64() & (n - 1)
