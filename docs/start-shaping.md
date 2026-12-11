@@ -107,9 +107,10 @@ keys. The draws never cross the wire, and every connection's differ.
 - **Timing across the schedule.** A Write during the schedule returns at
   once, but its data waits for the schedule's turns, so the time from a Write
   to its reply includes them: about four extra round trips on a new
-  connection. `Conn.WaitStart` waits for the schedule to end, and returns the
-  error that ended it, if any, so a caller measuring latency, such as a probe,
-  times the connection rather than its opening.
+  connection. `Conn.WaitStart` waits for the schedule to end and for what was
+  queued during it to be written, and returns the error that ended either,
+  if any, so a caller measuring latency, such as a probe, times the
+  connection rather than its opening.
 
 ## StartSizes
 

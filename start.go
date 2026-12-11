@@ -271,9 +271,8 @@ type startShaping struct {
 	handedOut atomic.Bool
 	// timedOut is set when the watchdog ends the schedule.
 	timedOut atomic.Bool
-	// ended is closed once running is false, however the schedule ended, and
-	// endErr is the error that ended it, set before ended closes.
-	ended  chan struct{}
+	// endErr is the error that ended the schedule or its flush, set before
+	// done closes.
 	endErr error
 	// done is closed once the schedule has ended and flushed, or failed.
 	done chan struct{}
@@ -295,10 +294,12 @@ type startShaping struct {
 	flushed, readOver atomic.Bool
 }
 
-// WaitStart waits until the start-shaping schedule has ended, or ctx is done,
-// and returns the error that ended the schedule, if any: the same error
-// however long after the schedule ended it is called. It returns nil at once on
-// a connection without a schedule.
+// WaitStart waits until the start-shaping schedule has ended and what Writes
+// queued during it has been written, or ctx is done. It returns the error that
+// ended the schedule or that write, if any, the same however long afterwards
+// it is called: [ErrStartTimedOut] when the schedule's watchdog ended them,
+// or the socket's timeout error when a write's deadline did. It returns nil at
+// once on a connection without a schedule.
 //
 // A Write during the schedule returns at once, but its data waits for the
 // schedule's turns, so the time from a Write to its reply includes them. A
@@ -310,10 +311,10 @@ func (c *Conn) WaitStart(ctx context.Context) error {
 		return nil
 	}
 	select {
-	case <-s.ended:
+	case <-s.done:
 	default:
 		select {
-		case <-s.ended:
+		case <-s.done:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -334,7 +335,6 @@ func (c *Conn) startSchedule(records []int, client bool, hs []byte) {
 		running:      true,
 		hs:           hs,
 		credReady:    make(chan struct{}),
-		ended:        make(chan struct{}),
 		done:         make(chan struct{}),
 	}
 	s.handedOut.Store(!client)
@@ -352,7 +352,10 @@ func (c *Conn) startSchedule(records []int, client bool, hs []byte) {
 	go c.runStart(s)
 }
 
-var errStartTimedOut = errors.New("twiddle: start-shaping schedule timed out")
+// ErrStartTimedOut is the error of a connection whose start-shaping schedule
+// its watchdog ended: the schedule, or the write of what was queued during it
+// on a socket that refuses deadlines, ran out of time.
+var ErrStartTimedOut = errors.New("twiddle: start-shaping schedule timed out")
 
 func (c *Conn) runStart(s *startShaping) {
 	defer close(s.done)
@@ -378,15 +381,9 @@ func (c *Conn) runStart(s *startShaping) {
 	s.flushUntil = time.Now().Add(s.timeout + time.Duration(queued)*time.Second/time.Duration(s.minFlushRate))
 	ceiling := s.flushUntil
 	s.running = false
-	if err != nil && s.timedOut.Load() {
-		// Closing the socket is how the watchdog ends the schedule, and the
-		// error that leaves behind would hide why.
-		err = errStartTimedOut
-	}
 	if err != nil {
 		s.err = err
 	}
-	s.endErr = err
 	// The schedule reads no more, so the caller's read deadline holds now.
 	if s.rdlSet {
 		c.raw.SetReadDeadline(s.rdl)
@@ -394,7 +391,6 @@ func (c *Conn) runStart(s *startShaping) {
 	s.rdlApplied.Store(true)
 	s.cond.Broadcast()
 	s.mu.Unlock()
-	close(s.ended)
 	if s.flushing {
 		// A peer that stops reading would otherwise hold the flush, and Close
 		// behind it, with no deadline at all. The deadline is renewed before
@@ -471,8 +467,9 @@ func (c *Conn) runStart(s *startShaping) {
 	if s.timedOut.Load() {
 		// Closing the socket is how the watchdog ends the schedule, and the
 		// error that leaves behind would hide why.
-		err = errStartTimedOut
+		err = ErrStartTimedOut
 	}
+	s.endErr = err
 	if err != nil {
 		s.mu.Lock()
 		s.err = err

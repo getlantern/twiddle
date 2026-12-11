@@ -1905,7 +1905,7 @@ func TestStartShapingWaitStartReportsATimedOutSchedule(t *testing.T) {
 	stillRunning(t, e.server)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := e.server.WaitStart(ctx); !errors.Is(err, errStartTimedOut) {
+	if err := e.server.WaitStart(ctx); !errors.Is(err, ErrStartTimedOut) {
 		t.Fatalf("WaitStart on a schedule the watchdog ended: %v", err)
 	}
 	if l.stalls.Load() == 0 {
@@ -1924,5 +1924,30 @@ func TestStartShapingWaitStartAfterCloseStillReportsTheSchedule(t *testing.T) {
 	e.client.Close()
 	if err := e.client.WaitStart(context.Background()); err != nil {
 		t.Fatalf("WaitStart after Close, on a schedule that ended cleanly: %v", err)
+	}
+}
+
+// WaitStart waits for what was queued during the schedule too, and reports
+// that write failing, though the schedule itself ended cleanly.
+func TestStartShapingWaitStartReportsAFailedFlush(t *testing.T) {
+	slowSchedule(t)
+	startTimeoutFor(t, 1500*time.Millisecond)
+	stallingServerLink(t, 8<<10)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	// Queued during the schedule, for a client that takes none of it: the
+	// flush blocks once the schedule ends.
+	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.server.WaitStart(ctx); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("WaitStart on a flush the peer never took: %v", err)
+	}
+	if err := e.server.start.err; err == nil {
+		t.Fatal("the flush did not fail, so the test proves nothing")
 	}
 }
