@@ -131,8 +131,10 @@ the mode as an option, so the bandit can compare twiddle and each mode as
 separate tracks. In schedule mode the plan is part of the protocol, so a
 change to the model, the sampler or the planner that plans differently needs
 a new type. `StartPlan` exposes the plan for a model and seed, and
-`TestStartPlanIsPinned` pins it over the shipped model, so such a change
-fails here before it ships; users such as lantern-box pin it too. Sizes mode
+`TestStartPlanIsPinned` pins it over the shipped model for 1,024 seeds, so
+such a change fails here unless it is confined to plans none of those seeds
+reach. A user that ships the model, such as lantern-box, should pin
+`StartPlan` too, so a dependency bump that changes it fails there. Sizes mode
 shares no plan: each end's draws are its own.
 
 ## Costs

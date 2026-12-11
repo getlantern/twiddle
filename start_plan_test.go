@@ -41,3 +41,13 @@ func TestStartPlanIsPinned(t *testing.T) {
 		t.Fatalf("StartPlan changed: digest %s, want %s", got, startPlanDigest)
 	}
 }
+
+func TestStartPlanFailsWithoutAModel(t *testing.T) {
+	var seed [32]byte
+	if plan, err := StartPlan(nil, seed); err == nil {
+		t.Fatalf("plan %v from a nil model", plan)
+	}
+	if plan, err := StartPlan(fixedModel{}, seed); err == nil {
+		t.Fatalf("plan %v from a model that draws nothing", plan)
+	}
+}
