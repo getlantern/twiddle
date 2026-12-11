@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/getlantern/twiddle/shapingmodel"
@@ -40,6 +41,24 @@ func TestStartPlanIsPinned(t *testing.T) {
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != startPlanDigest {
 		t.Fatalf("StartPlan changed: digest %s, want %s", got, startPlanDigest)
+	}
+}
+
+// A model whose draws never fit falls back to bringing each packet within
+// range. No seed reaches that with the shipped model, so TestStartPlanIsPinned
+// does not cover it: this pins it. The server's first packet becomes the
+// client's, every size is clamped to [startRecordOverhead, startMaxPacket]
+// keeping its direction, and the two full-size client packets that follow
+// share a record.
+func TestStartPlanFallbackIsPinned(t *testing.T) {
+	var seed [32]byte
+	plan, err := StartPlan(fixedModel{-5, 3000, 1448, -10, -9999}, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []int{startRecordOverhead, 2 * startMaxPacket, -startRecordOverhead, -startMaxPacket}
+	if !slices.Equal(plan, want) {
+		t.Fatalf("fallback plan %v, want %v", plan, want)
 	}
 }
 

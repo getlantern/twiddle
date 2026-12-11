@@ -136,7 +136,7 @@ func (p position) size(rng *rand.Rand, value uint16) int {
 	if total == 0 {
 		return 1
 	}
-	r := rng.Uint64N(total)
+	r := uint64n(rng, total)
 	i := sort.Search(n, func(i int) bool { return u64(entries[10*i+2:]) > r })
 	return int(u16(entries[10*i:]))
 }
@@ -149,7 +149,7 @@ func sample(data string, offset int, rng *rand.Rand) (uint16, bool) {
 	if total == 0 {
 		return 0, false
 	}
-	r := uint32(rng.Uint64N(uint64(total)))
+	r := uint32(uint64n(rng, uint64(total)))
 	for entry := offset + rowHeaderSize; ; entry += 4 {
 		weight := uint32(u16(data[entry+2:]))
 		if r < weight {

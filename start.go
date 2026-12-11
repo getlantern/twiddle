@@ -82,7 +82,7 @@ const (
 	// packets are brought within range.
 	startTries = 32
 	// startMaxQueued bounds what Writes may queue while the schedule runs.
-	startMaxQueued = 1 << 20
+	startMaxQueued = 256 << 10
 )
 
 // startGrace is how long a side waits, on its turn, for something to send
@@ -94,9 +94,22 @@ var startGrace = 5 * time.Millisecond
 // hold the connection. A variable for tests.
 var startTimeout = 30 * time.Second
 
-// startCloseWait bounds how long Close waits for the schedule to deliver what
-// Writes queued. A live peer finishes the schedule within a few round trips,
-// so this is only reached when it has stopped. A variable for tests.
+// startMinFlushRate sets how long the flush after the schedule may take in
+// all: startTimeout, plus a second for every startMinFlushRate bytes it has
+// to deliver. Its deadline is renewed while the peer takes data, so without
+// this a peer that took a byte now and then could hold the flush, and Close
+// behind it, for ever. With startMaxQueued queued it allows about four and
+// three-quarter minutes. A variable for tests.
+var startMinFlushRate = 1 << 10
+
+// flushEndGrace is how long past the flush's ceiling Close waits for it to
+// report how it ended. Each schedule takes it when it starts.
+const flushEndGrace = time.Second
+
+// startCloseWait bounds how long Close waits for the schedule to end. A live
+// peer finishes it within a few round trips, so this is only reached when it
+// has stopped. The flush after it is bounded by its own deadline instead. A
+// variable for tests.
 var startCloseWait = 5 * time.Second
 
 var errStartMismatch = errors.New("twiddle: start-shaping record does not match the schedule")
@@ -217,6 +230,12 @@ type startShaping struct {
 	running bool
 	// flushing is true while the schedule writes what it left queued.
 	flushing bool
+	// flushUntil is when the flush fails however it is going: see
+	// startMinFlushRate, which minFlushRate holds from the schedule's start.
+	flushUntil   time.Time
+	minFlushRate int
+	// endGrace is flushEndGrace, from the schedule's start.
+	endGrace time.Duration
 	// inflight is set while the schedule writes a record next took from out
 	// or hs, which awaitDelivery must wait for.
 	inflight bool
@@ -275,14 +294,16 @@ type startShaping struct {
 // stream. It must be called before c is handed out.
 func (c *Conn) startSchedule(records []int, client bool, hs []byte) {
 	s := &startShaping{
-		records:   records,
-		client:    client,
-		grace:     startGrace,
-		timeout:   startTimeout,
-		running:   true,
-		hs:        hs,
-		credReady: make(chan struct{}),
-		done:      make(chan struct{}),
+		records:      records,
+		client:       client,
+		grace:        startGrace,
+		timeout:      startTimeout,
+		minFlushRate: startMinFlushRate,
+		endGrace:     flushEndGrace,
+		running:      true,
+		hs:           hs,
+		credReady:    make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 	s.handedOut.Store(!client)
 	s.cond = sync.NewCond(&s.mu)
@@ -319,6 +340,9 @@ func (c *Conn) runStart(s *startShaping) {
 	pending, hs := s.out, s.hs
 	s.out, s.hs = nil, nil
 	s.flushing = len(pending) > 0 || len(hs) > 0
+	queued := len(pending) + len(hs)
+	s.flushUntil = time.Now().Add(s.timeout + time.Duration(queued)*time.Second/time.Duration(s.minFlushRate))
+	ceiling := s.flushUntil
 	s.running = false
 	if err != nil {
 		s.err = err
@@ -332,18 +356,53 @@ func (c *Conn) runStart(s *startShaping) {
 	s.mu.Unlock()
 	if s.flushing {
 		// A peer that stops reading would otherwise hold the flush, and Close
-		// behind it, with no deadline at all. Measured from here rather than
-		// the schedule's start, so a slow peer that is still reading is not
-		// cut off.
-		if c.raw.SetWriteDeadline(time.Now().Add(s.timeout)) != nil {
+		// behind it, with no deadline at all. The deadline is renewed before
+		// each write and whenever a write that timed out had made progress,
+		// so a slow peer that is still taking what Writes queued is not cut
+		// off before ceiling. A socket does not say when a write last made
+		// progress, so one that takes nothing is cut off after about one to
+		// two s.timeout, or at ceiling if that comes first.
+		next := func() (time.Duration, bool) {
+			left := time.Until(ceiling)
+			return min(s.timeout, left), left > 0
+		}
+		renew := func() bool {
+			d, ok := next()
+			if ok {
+				c.raw.SetWriteDeadline(time.Now().Add(d))
+			}
+			return ok
+		}
+		if d, _ := next(); c.raw.SetWriteDeadline(time.Now().Add(d)) != nil {
 			// A socket that refuses deadlines is bounded by closing it
-			// instead: the flush still delivers what Writes were told they
-			// wrote, if the peer takes it in time.
-			flushWatchdog = time.AfterFunc(s.timeout, func() {
+			// instead. Its progress within a write cannot be seen, so the
+			// timer is renewed only between writes.
+			flushWatchdog = time.AfterFunc(d, func() {
 				s.timedOut.Store(true)
 				c.raw.Close()
 			})
+			renew = func() bool {
+				d, ok := next()
+				if !ok {
+					// Past the ceiling: the write fails, as it would on a
+					// socket with deadlines, and the timer is left for the
+					// check below.
+					return false
+				}
+				// A timer that has already fired is closing the socket:
+				// renewing it would not stop that, and would hide that it
+				// fired.
+				if !flushWatchdog.Stop() {
+					s.timedOut.Store(true)
+					return false
+				}
+				flushWatchdog.Reset(d)
+				return true
+			}
 		}
+		c.wireMu.Lock()
+		c.beforeWrite = renew
+		c.wireMu.Unlock()
 	}
 	if err == nil && len(hs) > 0 {
 		err = c.writeHandshake(hs)
@@ -351,6 +410,9 @@ func (c *Conn) runStart(s *startShaping) {
 	if err == nil && len(pending) > 0 {
 		_, err = c.writeRecords(gather{cur: pending, n: len(pending)})
 	}
+	c.wireMu.Lock()
+	c.beforeWrite = nil
+	c.wireMu.Unlock()
 	if flushWatchdog != nil && !flushWatchdog.Stop() {
 		s.timedOut.Store(true)
 	}
@@ -585,19 +647,36 @@ func (s *startShaping) setWriteDeadline(t time.Time) bool {
 	return true
 }
 
-// awaitDelivery waits, at most startCloseWait, for the schedule to write
-// what Writes queued and the credential the server owes, so that closing
-// straight after a Write does not discard it. A record the schedule has taken
-// counts until its write completes. With nothing queued it returns at once,
-// so a peer cannot stall Close by holding the schedule. It reports false if
-// it gave up.
+// awaitDelivery waits for the schedule to write what Writes queued and the
+// credential the server owes, so that closing straight after a Write does not
+// discard it. A record the schedule has taken counts until its write
+// completes. While the schedule runs it waits at most startCloseWait, so a
+// peer cannot stall Close by holding the schedule. Once the schedule has ended
+// and only the flush is left, it waits for the flush: Writes were told their
+// data was written, and the flush fails by itself when the peer stops taking
+// it, or at flushUntil. It waits at most endGrace past flushUntil. With
+// nothing queued it returns at once. It reports false if it gave up.
 func (s *startShaping) awaitDelivery() bool {
 	deadline := time.Now().Add(startCloseWait)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closing = true
 	for (len(s.out) > 0 || len(s.hs) > 0 || s.inflight || s.flushing) && s.err == nil {
-		if !s.waitLocked(until(deadline)) {
+		// The flush's own deadline is flushUntil, so it has ended, one way
+		// or the other, very soon after: the grace lets a final write that
+		// made it in time be reported rather than cut off.
+		flushEnd := s.flushUntil.Add(s.endGrace)
+		dl := until(deadline)
+		if s.flushing && !s.running {
+			dl = until(flushEnd)
+		}
+		if !s.waitLocked(dl) {
+			// The schedule may have ended in time, and the flush begun,
+			// between the wait expiring and this waking: flushUntil is set
+			// only then, so it is read again here.
+			if s.flushing && !s.running && time.Now().Before(s.flushUntil.Add(s.endGrace)) {
+				continue
+			}
 			return false
 		}
 	}

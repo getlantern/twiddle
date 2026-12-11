@@ -134,8 +134,14 @@ a new type. `StartPlan` exposes the plan for a model and seed, and
 `TestStartPlanIsPinned` pins it over the shipped model for 1,024 seeds, so
 such a change fails here unless it is confined to plans none of those seeds
 reach. A user that ships the model, such as lantern-box, should pin
-`StartPlan` too, so a dependency bump that changes it fails there. Sizes mode
-shares no plan: each end's draws are its own.
+`StartPlan` too, so a dependency bump that changes it fails there.
+`TestStartPlanFallbackIsPinned` pins the fallback for a schedule that never
+fits, which no seed reaches with the shipped model. The two ends may be built
+with different Go releases, so the plan depends on nothing Go is free to
+change: the ChaCha8 stream is fixed by its specification (C2SP
+chacha8rand), and the model reduces it to a range with its own copy of
+Lemire's method rather than `rand.Rand.Uint64N`. Sizes mode shares no plan:
+each end's draws are its own.
 
 ## Costs
 
@@ -180,13 +186,18 @@ from a local server, 30 samples per transport interleaved in rounds:
   two, 4.5% with three to five and 1.8% with six or more: 0.47 on average.
   Before `Client` returns, the client's turns send padding at once rather
   than waiting `startGrace`, since nothing can have been written yet.
-- Writes during the schedule queue at most `startMaxQueued` (1 MiB); a
+- Writes during the schedule queue at most `startMaxQueued` (256 KiB); a
   larger Write waits for room under its write deadline. Concurrent Writes
   take turns, each whole, so one waiting for room cannot be split by
   another, including across the end of the schedule.
-- `Close` during the schedule waits, at most `startCloseWait` (5 s), for it
-  to write what Writes queued, including a record it is writing, so a write
-  followed by a close is not lost. A server's credential counts as queued
+- `Close` during the schedule waits for it to write what Writes queued,
+  including a record it is writing, so a write followed by a close is not
+  lost. It waits at most `startCloseWait` (5 s) for the schedule itself to
+  end. Once it has, it waits for the flush of what is left, as closing a TLS
+  connection delivers what Write handed the kernel: the flush fails by
+  itself if the peer stops taking it, or at its ceiling (below), and
+  `Close` waits at most `flushEndGrace` (1 s) past that for it to end. Its
+  close_notify is bounded too, by `closeNotifyWait` (5 s). A server's credential counts as queued
   until its schedule has sent it, so a server that closes at once does not
   cut off the client's rotation. With nothing queued it does not wait. Later
   Writes fail and waiting Reads return. If the peer has not taken the data
@@ -198,6 +209,17 @@ from a local server, 30 samples per transport interleaved in rounds:
 - Deadlines set during the schedule are held. The read deadline reaches the
   socket when the schedule stops reading. The write deadline reaches it once
   the data the schedule left queued is written, since that data's Writes
-  have already returned success. That write has its own bound of
-  `startTimeout` from when it starts, and a Write behind it waits under its
-  own write deadline.
+  have already returned success. Its deadline is `startTimeout`, renewed
+  before each write and whenever a write timed out having made progress, so
+  a slow peer that is still taking the data is not cut off before the
+  flush's ceiling, below. A socket does not say when a write last made
+  progress, so a peer that takes nothing is cut off after about one to two
+  `startTimeout`, or at the ceiling if that comes first. On a socket that refuses
+  deadlines a watchdog closes it instead, renewed between writes only, so
+  there each write, of up to 64 KiB, must finish within `startTimeout`. So
+  that a peer taking a byte now and then cannot hold it for ever, the flush
+  has a ceiling of `startTimeout` plus a second per `startMinFlushRate`
+  (1 KiB) of what it has to deliver: with `startMaxQueued` queued, about
+  four and three-quarter minutes. A transfer slower than 1 KiB/s on average
+  still finishes if it fits that. A Write behind it waits under its own write
+  deadline.
