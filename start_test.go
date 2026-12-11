@@ -1790,12 +1790,34 @@ func TestStartShapingAnEmptyWriteDoesNotWaitItsTurn(t *testing.T) {
 	}
 }
 
+// longerModel runs long enough, with slowSchedule, to be still running when
+// startPair returns.
+func longerModel() fixedModel {
+	var m fixedModel
+	for range 20 {
+		m = append(m, 100, -200)
+	}
+	return m
+}
+
+// stillRunning fails t unless c's schedule is running.
+func stillRunning(t *testing.T, c *Conn) {
+	t.Helper()
+	c.start.mu.Lock()
+	defer c.start.mu.Unlock()
+	if !c.start.running {
+		t.Fatal("the schedule ended before the test could use it")
+	}
+}
+
 func TestStartShapingWaitStartWaitsForTheSchedule(t *testing.T) {
 	slowSchedule(t)
-	e, err := startPair(t, longModel, longModel)
+	e, err := startPair(t, longerModel(), longerModel())
 	if err != nil || e.serverErr != nil {
 		t.Fatalf("client %v, server %v", err, e.serverErr)
 	}
+	stillRunning(t, e.client)
+	stillRunning(t, e.server)
 	for _, c := range []*Conn{e.client, e.server} {
 		if err := c.WaitStart(context.Background()); err != nil {
 			t.Fatal(err)
@@ -1811,10 +1833,11 @@ func TestStartShapingWaitStartWaitsForTheSchedule(t *testing.T) {
 
 func TestStartShapingWaitStartHonoursItsContext(t *testing.T) {
 	slowSchedule(t)
-	e, err := startPair(t, longModel, longModel)
+	e, err := startPair(t, longerModel(), longerModel())
 	if err != nil || e.serverErr != nil {
 		t.Fatalf("client %v, server %v", err, e.serverErr)
 	}
+	stillRunning(t, e.server)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := e.server.WaitStart(ctx); !errors.Is(err, context.Canceled) {
@@ -1824,14 +1847,11 @@ func TestStartShapingWaitStartHonoursItsContext(t *testing.T) {
 
 func TestStartShapingWaitStartReportsAFailedSchedule(t *testing.T) {
 	slowSchedule(t)
-	var model fixedModel
-	for range 20 {
-		model = append(model, 100, -200)
-	}
-	e, err := startPair(t, model, model)
+	e, err := startPair(t, longerModel(), longerModel())
 	if err != nil || e.serverErr != nil {
 		t.Fatalf("client %v, server %v", err, e.serverErr)
 	}
+	stillRunning(t, e.server)
 	e.client.raw.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -1867,5 +1887,42 @@ func TestStartShapingWaitStartAfterTheSchedulePrefersItsEnd(t *testing.T) {
 		if err := e.client.WaitStart(ctx); err != nil {
 			t.Fatalf("WaitStart after the schedule, with a done context: %v", err)
 		}
+	}
+}
+
+// A schedule the watchdog ends reports that, not the error closing the socket
+// left behind.
+func TestStartShapingWaitStartReportsATimedOutSchedule(t *testing.T) {
+	slowSchedule(t)
+	startTimeoutFor(t, 500*time.Millisecond)
+	link := stallingServerLink(t, 0)
+	e, err := startPair(t, longerModel(), longerModel())
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	l := link()
+	l.stallAfter.Store(l.written.Load() + 1)
+	stillRunning(t, e.server)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.server.WaitStart(ctx); !errors.Is(err, errStartTimedOut) {
+		t.Fatalf("WaitStart on a schedule the watchdog ended: %v", err)
+	}
+	if l.stalls.Load() == 0 {
+		t.Fatal("the schedule never stalled, so the test proves nothing")
+	}
+}
+
+// What WaitStart reports does not change once the schedule has ended, though
+// Close changes the connection's own error.
+func TestStartShapingWaitStartAfterCloseStillReportsTheSchedule(t *testing.T) {
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	waitStart(t, e.client, e.server)
+	e.client.Close()
+	if err := e.client.WaitStart(context.Background()); err != nil {
+		t.Fatalf("WaitStart after Close, on a schedule that ended cleanly: %v", err)
 	}
 }
