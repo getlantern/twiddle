@@ -236,6 +236,10 @@ type Conn struct {
 	// docs/framing.md. Records sent outside flush clear it. Guarded by
 	// wireMu.
 	afterMax bool
+	// beforeWrite, if set, runs before each write to the socket. The
+	// start-shaping flush uses it to renew its deadline, so a peer that is
+	// still taking what was queued is not cut off. Guarded by wireMu.
+	beforeWrite func()
 
 	// closeOnce guards the close_notify alert: Close may be called more than
 	// once, and a second alert would itself be the anomaly.
@@ -477,6 +481,7 @@ func (c *Conn) flushAs(typ byte, data *gather) error {
 		out = c.appendRecord(out, typ, data, take, padTo)
 		c.afterMax = !shaped && innerLen(take, padTo) == maxInner
 		if shaped || len(out) >= writeBatch || data.n == 0 {
+			callIf(c.beforeWrite)
 			if _, err := c.raw.Write(out); err != nil {
 				return err
 			}
@@ -525,6 +530,7 @@ func (c *Conn) writeRecord(typ byte, payload []byte, padTo int) error {
 	bp := sealPool.Get().(*[]byte)
 	g := gather{cur: payload, n: len(payload)}
 	out := c.appendRecord((*bp)[:0], typ, &g, len(payload), padTo)
+	callIf(c.beforeWrite)
 	_, err := c.raw.Write(out)
 	*bp = out[:0]
 	sealPool.Put(bp)
@@ -705,12 +711,12 @@ func (c *Conn) release(bp *[]byte) {
 // reason to fail Close. Once only, because Close may be called twice and a
 // second alert would itself be the anomaly.
 //
-// During the start-shaping schedule Close first waits, at most
-// startCloseWait, for the schedule to write what Writes queued and the
-// credential the server owes, then fails later Writes and wakes Reads. If the
-// peer has not taken it all by then, or the schedule is still running, Close
-// skips close_notify, which would wait behind the schedule's own writes, and
-// closing the socket ends the schedule.
+// During the start-shaping schedule Close first waits for the schedule to
+// write what Writes queued and the credential the server owes (see
+// awaitDelivery), then fails later Writes and wakes Reads. If the peer has not
+// taken it all, or the schedule is still running, Close skips close_notify,
+// which would wait behind the schedule's own writes, and closing the socket
+// ends the schedule.
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
 		if s := c.start; s != nil {

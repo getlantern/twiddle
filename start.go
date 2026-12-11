@@ -82,7 +82,7 @@ const (
 	// packets are brought within range.
 	startTries = 32
 	// startMaxQueued bounds what Writes may queue while the schedule runs.
-	startMaxQueued = 1 << 20
+	startMaxQueued = 256 << 10
 )
 
 // startGrace is how long a side waits, on its turn, for something to send
@@ -94,9 +94,10 @@ var startGrace = 5 * time.Millisecond
 // hold the connection. A variable for tests.
 var startTimeout = 30 * time.Second
 
-// startCloseWait bounds how long Close waits for the schedule to deliver what
-// Writes queued. A live peer finishes the schedule within a few round trips,
-// so this is only reached when it has stopped. A variable for tests.
+// startCloseWait bounds how long Close waits for the schedule to end. A live
+// peer finishes it within a few round trips, so this is only reached when it
+// has stopped. The flush after it is bounded by its own deadline instead. A
+// variable for tests.
 var startCloseWait = 5 * time.Second
 
 var errStartMismatch = errors.New("twiddle: start-shaping record does not match the schedule")
@@ -332,18 +333,23 @@ func (c *Conn) runStart(s *startShaping) {
 	s.mu.Unlock()
 	if s.flushing {
 		// A peer that stops reading would otherwise hold the flush, and Close
-		// behind it, with no deadline at all. Measured from here rather than
-		// the schedule's start, so a slow peer that is still reading is not
-		// cut off.
+		// behind it, with no deadline at all. The deadline is renewed before
+		// each write rather than set once for the whole flush, so a slow peer
+		// that is still taking what Writes queued is never cut off: only one
+		// that takes nothing for s.timeout is.
+		renew := func() { c.raw.SetWriteDeadline(time.Now().Add(s.timeout)) }
 		if c.raw.SetWriteDeadline(time.Now().Add(s.timeout)) != nil {
 			// A socket that refuses deadlines is bounded by closing it
-			// instead: the flush still delivers what Writes were told they
-			// wrote, if the peer takes it in time.
+			// instead, on the same terms.
 			flushWatchdog = time.AfterFunc(s.timeout, func() {
 				s.timedOut.Store(true)
 				c.raw.Close()
 			})
+			renew = func() { flushWatchdog.Reset(s.timeout) }
 		}
+		c.wireMu.Lock()
+		c.beforeWrite = renew
+		c.wireMu.Unlock()
 	}
 	if err == nil && len(hs) > 0 {
 		err = c.writeHandshake(hs)
@@ -351,6 +357,9 @@ func (c *Conn) runStart(s *startShaping) {
 	if err == nil && len(pending) > 0 {
 		_, err = c.writeRecords(gather{cur: pending, n: len(pending)})
 	}
+	c.wireMu.Lock()
+	c.beforeWrite = nil
+	c.wireMu.Unlock()
 	if flushWatchdog != nil && !flushWatchdog.Stop() {
 		s.timedOut.Store(true)
 	}
@@ -585,19 +594,25 @@ func (s *startShaping) setWriteDeadline(t time.Time) bool {
 	return true
 }
 
-// awaitDelivery waits, at most startCloseWait, for the schedule to write
-// what Writes queued and the credential the server owes, so that closing
-// straight after a Write does not discard it. A record the schedule has taken
-// counts until its write completes. With nothing queued it returns at once,
-// so a peer cannot stall Close by holding the schedule. It reports false if
-// it gave up.
+// awaitDelivery waits for the schedule to write what Writes queued and the
+// credential the server owes, so that closing straight after a Write does not
+// discard it. A record the schedule has taken counts until its write
+// completes. While the schedule runs it waits at most startCloseWait, so a
+// peer cannot stall Close by holding the schedule. Once the schedule has ended
+// and only the flush is left, it waits for the flush: Writes were told their
+// data was written, and the flush fails by itself when the peer stops taking
+// it. With nothing queued it returns at once. It reports false if it gave up.
 func (s *startShaping) awaitDelivery() bool {
 	deadline := time.Now().Add(startCloseWait)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closing = true
 	for (len(s.out) > 0 || len(s.hs) > 0 || s.inflight || s.flushing) && s.err == nil {
-		if !s.waitLocked(until(deadline)) {
+		dl := until(deadline)
+		if s.flushing && !s.running {
+			dl = until(time.Time{})
+		}
+		if !s.waitLocked(dl) {
 			return false
 		}
 	}
