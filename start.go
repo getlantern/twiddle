@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -116,6 +117,24 @@ func checkStartModel(m StartModel, mode StartMode) error {
 
 var errStartEmpty = errors.New("twiddle: start-shaping model draws no packets")
 
+// StartPlan is the records, by signed size and positive from the client, that
+// a StartSchedule connection using m exchanges when its opening derives seed.
+// Both ends derive it and check the records each expects during the
+// schedule against it, so it is part of StartSchedule's wire protocol: a
+// change to it for some model and seed can break the connections between ends
+// on either side of that change that draw that seed, when they reach a record
+// the two plan differently. Callers pin it to catch such a change. StartSizes has no shared plan,
+// since each end's draws are its own. It fails for a nil model, or one that
+// draws no packets.
+func StartPlan(m StartModel, seed [32]byte) ([]int, error) {
+	if m == nil {
+		return nil, errStartNoModel
+	}
+	return startPlan(m, seed)
+}
+
+var errStartNoModel = errors.New("twiddle: no start-shaping model")
+
 // startPlan draws the schedule's packets from m and turns them into records.
 // It fails for a model that draws none, such as a shapingmodel.Model not from
 // Open. A schedule shorter than startPackets is fine: the server sends what is
@@ -133,7 +152,9 @@ func startPlan(m StartModel, seed [32]byte) ([]int, error) {
 		}
 	}
 	// Rare: bring each packet within range, keeping its direction, and make
-	// the first the client's.
+	// the first the client's. The model may share the slice it returned, so
+	// work on a copy.
+	packets = slices.Clone(packets)
 	if len(packets) > 0 && packets[0] < 0 {
 		packets[0] = -packets[0]
 	}

@@ -124,12 +124,18 @@ results above.
 
 ## Compatibility
 
-Start shaping changes the wire, and both ends must agree on the model and the
-mode, through their provisioned config, as they already must on the cover
-profile. lantern-box exposes it as a separate protocol type, `twiddle2`, with
+Start shaping changes the wire, and both ends must agree on the mode, through
+their provisioned config, as they already must on the cover profile. In
+schedule mode they must also agree on the plan, and so on the model. lantern-box exposes it as a separate protocol type, `twiddle2`, with
 the mode as an option, so the bandit can compare twiddle and each mode as
-separate tracks. The model's draws are part of the protocol: a model that draws
-differently needs a new type.
+separate tracks. In schedule mode the plan is part of the protocol, so a
+change to the model, the sampler or the planner that plans differently needs
+a new type. `StartPlan` exposes the plan for a model and seed, and
+`TestStartPlanIsPinned` pins it over the shipped model for 1,024 seeds, so
+such a change fails here unless it is confined to plans none of those seeds
+reach. A user that ships the model, such as lantern-box, should pin
+`StartPlan` too, so a dependency bump that changes it fails there. Sizes mode
+shares no plan: each end's draws are its own.
 
 ## Costs
 
