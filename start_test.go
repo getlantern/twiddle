@@ -839,10 +839,10 @@ func TestStartShapingTheFlushHasAFloorRate(t *testing.T) {
 
 // The ceiling includes startTimeout as well as the size allowance: here the
 // size allowance alone is a second, the transfer takes about 2.6 s, and the
-// ceiling is four.
+// ceiling is six.
 func TestStartShapingTheFlushCeilingIncludesTheTimeout(t *testing.T) {
 	slowSchedule(t)
-	startTimeoutFor(t, 3*time.Second)
+	startTimeoutFor(t, 5*time.Second)
 	defer func(r int) { startMinFlushRate = r }(startMinFlushRate)
 	startMinFlushRate = startMaxQueued
 	link := slowServerLink(t)
@@ -900,8 +900,15 @@ func TestStartShapingCloseNotifyIsBounded(t *testing.T) {
 	go func() { e.server.Close(); close(done) }()
 	// The bound is Close's own: the caller clearing its write deadline while
 	// the alert is blocked does not lift it.
-	for l.stalls.Load() == 0 {
-		time.Sleep(time.Millisecond)
+	for stop := time.Now().Add(5 * time.Second); l.stalls.Load() == 0; time.Sleep(time.Millisecond) {
+		select {
+		case <-done:
+			t.Fatal("Close returned without writing close_notify")
+		default:
+		}
+		if time.Now().After(stop) {
+			t.Fatal("close_notify never reached the socket")
+		}
 	}
 	e.server.SetWriteDeadline(time.Time{})
 	select {

@@ -102,6 +102,10 @@ var startTimeout = 30 * time.Second
 // three-quarter minutes. A variable for tests.
 var startMinFlushRate = 1 << 10
 
+// flushEndGrace is how long past the flush's ceiling Close waits for it to
+// report how it ended.
+const flushEndGrace = time.Second
+
 // startCloseWait bounds how long Close waits for the schedule to end. A live
 // peer finishes it within a few round trips, so this is only reached when it
 // has stopped. The flush after it is bounded by its own deadline instead. A
@@ -377,8 +381,16 @@ func (c *Conn) runStart(s *startShaping) {
 			renew = func() bool {
 				d, ok := next()
 				// A timer that has already fired is closing the socket:
-				// renewing it would not stop that.
-				return ok && flushWatchdog.Reset(d)
+				// renewing it would not stop that, and would hide that it
+				// fired.
+				if !flushWatchdog.Stop() {
+					s.timedOut.Store(true)
+					return false
+				}
+				if ok {
+					flushWatchdog.Reset(d)
+				}
+				return ok
 			}
 		}
 		c.wireMu.Lock()
@@ -643,14 +655,18 @@ func (s *startShaping) awaitDelivery() bool {
 	defer s.mu.Unlock()
 	s.closing = true
 	for (len(s.out) > 0 || len(s.hs) > 0 || s.inflight || s.flushing) && s.err == nil {
+		// The flush's own deadline is flushUntil, so it has ended, one way
+		// or the other, very soon after: the grace lets a final write that
+		// made it in time be reported rather than cut off.
+		flushEnd := s.flushUntil.Add(flushEndGrace)
 		dl := until(deadline)
 		if s.flushing && !s.running {
-			dl = until(s.flushUntil)
+			dl = until(flushEnd)
 		}
 		if !s.waitLocked(dl) {
 			// The schedule may have ended in time, and the flush begun,
 			// between the wait expiring and this waking.
-			if s.flushing && !s.running && time.Now().Before(s.flushUntil) {
+			if s.flushing && !s.running && time.Now().Before(flushEnd) {
 				continue
 			}
 			return false
