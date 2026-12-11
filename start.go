@@ -116,6 +116,15 @@ func checkStartModel(m StartModel, mode StartMode) error {
 
 var errStartEmpty = errors.New("twiddle: start-shaping model draws no packets")
 
+// StartPlan is the records, by signed size and positive from the client, that
+// a StartSchedule connection using m exchanges when its opening derives seed.
+// Both ends derive it and check each record against it, so it is part of
+// StartSchedule's wire protocol: a change to it for some model and seed breaks
+// the connections between ends on either side of that change that draw that
+// seed. Callers pin it to catch such a change. StartSizes has no shared plan,
+// since each end's draws are its own.
+func StartPlan(m StartModel, seed [32]byte) ([]int, error) { return startPlan(m, seed) }
+
 // startPlan draws the schedule's packets from m and turns them into records.
 // It fails for a model that draws none, such as a shapingmodel.Model not from
 // Open. A schedule shorter than startPackets is fine: the server sends what is
