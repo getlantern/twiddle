@@ -854,7 +854,30 @@ func TestStartShapingTheFlushCeilingIncludesTheTimeout(t *testing.T) {
 	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
 		t.Fatal(err)
 	}
+	start := time.Now()
 	readAll(t, e.client, startMaxQueued)
+	if d := time.Since(start); d < 1500*time.Millisecond {
+		t.Fatalf("read it all in %v: within the size allowance alone", d)
+	}
+}
+
+// Close waits a grace past the flush's ceiling, which is also its last
+// deadline, for a final write that made it in time to be reported.
+func TestStartShapingCloseWaitsAGracePastTheCeiling(t *testing.T) {
+	defer func(d time.Duration) { flushEndGrace = d }(flushEndGrace)
+	flushEndGrace = 500 * time.Millisecond
+	s := &startShaping{flushing: true, flushUntil: time.Now(), done: make(chan struct{})}
+	s.cond = sync.NewCond(&s.mu)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		s.mu.Lock()
+		s.flushing = false
+		s.cond.Broadcast()
+		s.mu.Unlock()
+	}()
+	if !s.awaitDelivery() {
+		t.Fatal("awaitDelivery gave up on a flush that ended within the grace")
+	}
 }
 
 // On a socket that refuses deadlines, a flush the peer takes nothing of is
@@ -933,6 +956,16 @@ func TestStartShapingCloseNotifyIsBoundedWithoutDeadlines(t *testing.T) {
 	l.stallAfter.Store(1)
 	done := make(chan error, 1)
 	go func() { done <- e.server.Close() }()
+	for stop := time.Now().Add(5 * time.Second); l.stalls.Load() == 0; time.Sleep(time.Millisecond) {
+		select {
+		case <-done:
+			t.Fatal("Close returned without writing close_notify")
+		default:
+		}
+		if time.Now().After(stop) {
+			t.Fatal("close_notify never reached the socket")
+		}
+	}
 	select {
 	case err := <-done:
 		if err != nil {

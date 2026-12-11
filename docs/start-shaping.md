@@ -195,7 +195,8 @@ from a local server, 30 samples per transport interleaved in rounds:
   lost. It waits at most `startCloseWait` (5 s) for the schedule itself to
   end. Once it has, it waits for the flush of what is left, as closing a TLS
   connection delivers what Write handed the kernel: the flush fails by
-  itself if the peer stops taking it, or at its ceiling (below). Its
+  itself if the peer stops taking it, or at its ceiling (below), and
+  `Close` waits at most `flushEndGrace` (1 s) past that for it to end. Its
   close_notify is bounded too, by `closeNotifyWait` (5 s). A server's credential counts as queued
   until its schedule has sent it, so a server that closes at once does not
   cut off the client's rotation. With nothing queued it does not wait. Later

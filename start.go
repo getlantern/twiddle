@@ -103,8 +103,8 @@ var startTimeout = 30 * time.Second
 var startMinFlushRate = 1 << 10
 
 // flushEndGrace is how long past the flush's ceiling Close waits for it to
-// report how it ended.
-const flushEndGrace = time.Second
+// report how it ended. A variable for tests.
+var flushEndGrace = time.Second
 
 // startCloseWait bounds how long Close waits for the schedule to end. A live
 // peer finishes it within a few round trips, so this is only reached when it
@@ -380,6 +380,12 @@ func (c *Conn) runStart(s *startShaping) {
 			})
 			renew = func() bool {
 				d, ok := next()
+				if !ok {
+					// Past the ceiling: the write fails, as it would on a
+					// socket with deadlines, and the timer is left for the
+					// check below.
+					return false
+				}
 				// A timer that has already fired is closing the socket:
 				// renewing it would not stop that, and would hide that it
 				// fired.
@@ -387,10 +393,8 @@ func (c *Conn) runStart(s *startShaping) {
 					s.timedOut.Store(true)
 					return false
 				}
-				if ok {
-					flushWatchdog.Reset(d)
-				}
-				return ok
+				flushWatchdog.Reset(d)
+				return true
 			}
 		}
 		c.wireMu.Lock()
@@ -647,7 +651,7 @@ func (s *startShaping) setWriteDeadline(t time.Time) bool {
 // peer cannot stall Close by holding the schedule. Once the schedule has ended
 // and only the flush is left, it waits for the flush: Writes were told their
 // data was written, and the flush fails by itself when the peer stops taking
-// it, and by flushUntil at the latest. With nothing queued it returns at once.
+// it, and until flushEndGrace past flushUntil at the latest. With nothing queued it returns at once.
 // It reports false if it gave up.
 func (s *startShaping) awaitDelivery() bool {
 	deadline := time.Now().Add(startCloseWait)
