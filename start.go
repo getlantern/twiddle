@@ -296,14 +296,16 @@ type startShaping struct {
 // WaitStart waits until the start-shaping schedule has ended, however it
 // ended, or ctx is done. It returns ctx's error in the second case, and nil
 // otherwise, at once on a connection without a schedule: a schedule that
-// failed shows on the connection's next Read or Write.
+// failed shows on the connection's Writes, and on its Reads once what arrived
+// before the failure has been read.
 //
 // A Write during the schedule returns at once, but its data waits for the
 // schedule's turns, so the time from a Write to its reply includes them. A
 // caller timing that, such as a latency probe on a new connection, calls
 // WaitStart before its first Write, so that it times the connection rather
-// than its opening. What earlier Writes queued is written once the schedule
-// ends, ahead of later Writes.
+// than its opening. WaitStart does not wait for what is written once the
+// schedule ends, ahead of later Writes: what earlier Writes queued, and on the
+// server any of the credential the schedule had no room for.
 func (c *Conn) WaitStart(ctx context.Context) error {
 	s := c.start
 	if s == nil {

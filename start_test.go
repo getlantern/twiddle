@@ -141,8 +141,9 @@ func scheduled(records []int) (client, server []int) {
 	return client, server
 }
 
-// waitStart waits for both ends' schedules to end.
-func waitStart(t *testing.T, conns ...*Conn) {
+// waitFlushed waits for each schedule to end and what it left queued to be
+// written, unlike Conn.WaitStart, which waits for the schedule alone.
+func waitFlushed(t *testing.T, conns ...*Conn) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for _, c := range conns {
@@ -161,7 +162,7 @@ func TestStartShapingSendsTheScheduleAndRotatesTheCredential(t *testing.T) {
 	if err != nil || e.serverErr != nil {
 		t.Fatalf("client %v, server %v", err, e.serverErr)
 	}
-	waitStart(t, e.client, e.server)
+	waitFlushed(t, e.client, e.server)
 
 	records := startRecords(model)
 	// The two max-size packets and the 300 after them are one record, as are
@@ -468,7 +469,7 @@ func TestStartShapingWriteDeadlineDoesNotFailQueuedWrites(t *testing.T) {
 	if _, err := io.ReadFull(e.server, got); err != nil || got[0] != 'a' {
 		t.Fatalf("server read %q, %v", got, err)
 	}
-	waitStart(t, e.client)
+	waitFlushed(t, e.client)
 	// Once the schedule has ended, the deadline is the socket's.
 	if _, err := e.client.Write([]byte("b")); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("write after the deadline returned %v", err)
@@ -987,7 +988,7 @@ func TestStartShapingCloseNotifyIsBounded(t *testing.T) {
 		t.Fatalf("client %v, server %v", err, e.serverErr)
 	}
 	l := link()
-	waitStart(t, e.client, e.server)
+	waitFlushed(t, e.client, e.server)
 	l.stallAfter.Store(1)
 	done := make(chan struct{})
 	go func() { e.server.Close(); close(done) }()
@@ -1022,7 +1023,7 @@ func TestStartShapingCloseNotifyIsBoundedWithoutDeadlines(t *testing.T) {
 		t.Fatalf("client %v, server %v", err, e.serverErr)
 	}
 	l := link()
-	waitStart(t, e.client, e.server)
+	waitFlushed(t, e.client, e.server)
 	l.stallAfter.Store(1)
 	done := make(chan error, 1)
 	go func() { done <- e.server.Close() }()
@@ -1886,7 +1887,7 @@ func TestStartShapingWaitStartAfterTheSchedulePrefersItsEnd(t *testing.T) {
 	if err != nil || e.serverErr != nil {
 		t.Fatalf("client %v, server %v", err, e.serverErr)
 	}
-	waitStart(t, e.client, e.server)
+	waitFlushed(t, e.client, e.server)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for range 50 {
