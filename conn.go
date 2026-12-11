@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -236,10 +237,11 @@ type Conn struct {
 	// docs/framing.md. Records sent outside flush clear it. Guarded by
 	// wireMu.
 	afterMax bool
-	// beforeWrite, if set, runs before each write to the socket. The
-	// start-shaping flush uses it to renew its deadline, so a peer that is
-	// still taking what was queued is not cut off. Guarded by wireMu.
-	beforeWrite func()
+	// beforeWrite, if set, runs before each write to the socket, and again
+	// when a write timed out having made progress; the write fails if it
+	// reports false. The start-shaping flush uses it to renew its idle
+	// deadline. Guarded by wireMu.
+	beforeWrite func() bool
 
 	// closeOnce guards the close_notify alert: Close may be called more than
 	// once, and a second alert would itself be the anomaly.
@@ -481,8 +483,7 @@ func (c *Conn) flushAs(typ byte, data *gather) error {
 		out = c.appendRecord(out, typ, data, take, padTo)
 		c.afterMax = !shaped && innerLen(take, padTo) == maxInner
 		if shaped || len(out) >= writeBatch || data.n == 0 {
-			callIf(c.beforeWrite)
-			if _, err := c.raw.Write(out); err != nil {
+			if err := c.writeRaw(out); err != nil {
 				return err
 			}
 			out = out[:0]
@@ -490,6 +491,26 @@ func (c *Conn) flushAs(typ byte, data *gather) error {
 	}
 	return nil
 }
+
+// writeRaw writes b to the socket. With beforeWrite set, a write that times out
+// having made progress goes on with the rest, so the deadline bounds how long
+// the peer takes nothing rather than how long b takes. The caller must hold
+// wireMu.
+func (c *Conn) writeRaw(b []byte) error {
+	if c.beforeWrite != nil && !c.beforeWrite() {
+		return os.ErrDeadlineExceeded
+	}
+	for {
+		n, err := c.raw.Write(b)
+		if err == nil || c.beforeWrite == nil || n == 0 || !errors.Is(err, os.ErrDeadlineExceeded) || !c.beforeWrite() {
+			return err
+		}
+		b = b[n:]
+	}
+}
+
+// closeNotifyWait bounds Close's write of close_notify. A variable for tests.
+var closeNotifyWait = 5 * time.Second
 
 // innerLen is the inner length appendRecord gives a record of take payload
 // bytes padded to padTo: what the record's size on the wire follows from.
@@ -530,8 +551,7 @@ func (c *Conn) writeRecord(typ byte, payload []byte, padTo int) error {
 	bp := sealPool.Get().(*[]byte)
 	g := gather{cur: payload, n: len(payload)}
 	out := c.appendRecord((*bp)[:0], typ, &g, len(payload), padTo)
-	callIf(c.beforeWrite)
-	_, err := c.raw.Write(out)
+	err := c.writeRaw(out)
 	*bp = out[:0]
 	sealPool.Put(bp)
 	return err
@@ -724,6 +744,11 @@ func (c *Conn) Close() error {
 			if running := s.close(); !delivered || running {
 				return
 			}
+		}
+		// Bounded, so a peer that stopped reading cannot hold Close.
+		if c.raw.SetWriteDeadline(time.Now().Add(closeNotifyWait)) != nil {
+			t := time.AfterFunc(closeNotifyWait, func() { c.raw.Close() })
+			defer t.Stop()
 		}
 		_ = c.writeSized(contentAlert, []byte{alertWarning, alertCloseNotify}, closeNotifyWire)
 	})

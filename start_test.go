@@ -765,6 +765,111 @@ func TestStartShapingCloseDeliversTheFlushToASlowPeer(t *testing.T) {
 	}
 }
 
+// A single write may take longer than startTimeout on a slow link. The
+// deadline is an idle one: a write that timed out having made progress goes
+// on. Here each 64 KiB batch takes about 0.65 s against a 0.4 s timeout.
+func TestStartShapingTheFlushOutlastsTheTimeoutWithinAWrite(t *testing.T) {
+	slowSchedule(t)
+	startTimeoutFor(t, 400*time.Millisecond)
+	link := slowServerLink(t)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	link().paced.Store(true)
+	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, e.client, startMaxQueued)
+}
+
+// The same over a socket that refuses deadlines, which the flush bounds with
+// a watchdog it renews between writes.
+func TestStartShapingTheFlushWaitsForASlowPeerWithoutDeadlines(t *testing.T) {
+	slowSchedule(t)
+	startTimeoutFor(t, time.Second)
+	link := deadlineFreeServerLink(t)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	link().paced.Store(true)
+	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	readAll(t, e.client, startMaxQueued)
+	if time.Since(start) < 2*startTimeout {
+		t.Fatalf("read it all in %v: too fast to show the flush outlasts startTimeout", time.Since(start))
+	}
+}
+
+// A peer that keeps taking data, but too slowly to finish at
+// startMinFlushRate, is cut off, and Close does not wait on it past that.
+func TestStartShapingTheFlushHasAFloorRate(t *testing.T) {
+	slowSchedule(t)
+	startTimeoutFor(t, time.Second)
+	defer func(r int) { startMinFlushRate = r }(startMinFlushRate)
+	startMinFlushRate = 1 << 20 // the link manages about 100 KB/s
+	defer func(d time.Duration) { startCloseWait = d }(startCloseWait)
+	startCloseWait = 200 * time.Millisecond
+	link := slowServerLink(t)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	link().paced.Store(true)
+	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{})
+	start := time.Now()
+	go func() { e.server.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close waited on a flush below the floor rate")
+	}
+	// startTimeout plus a quarter second for 256 KiB at 1 MiB/s.
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("Close took %v", d)
+	}
+	buf := make([]byte, 32<<10)
+	got := 0
+	for {
+		n, err := e.client.Read(buf)
+		got += n
+		if err != nil {
+			break
+		}
+	}
+	if got >= startMaxQueued {
+		t.Fatalf("a flush below the floor rate delivered all %d bytes", got)
+	}
+}
+
+// Close's close_notify cannot be held by a peer that stopped reading.
+func TestStartShapingCloseNotifyIsBounded(t *testing.T) {
+	slowSchedule(t)
+	defer func(d time.Duration) { closeNotifyWait = d }(closeNotifyWait)
+	closeNotifyWait = 300 * time.Millisecond
+	link := slowServerLink(t)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	l := link()
+	waitStart(t, e.client, e.server)
+	l.stallAfter.Store(1)
+	done := make(chan struct{})
+	go func() { e.server.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung writing close_notify to a peer that stopped reading")
+	}
+}
+
 func defaultModel(t *testing.T) StartModel {
 	t.Helper()
 	m, err := shapingmodel.Default()
@@ -926,9 +1031,11 @@ type slowLink struct {
 	// stallAfter, if positive, makes Write send nothing more once that many
 	// bytes have gone, as a peer that stopped reading would once the buffers
 	// fill, until the deadline or Close.
-	stallAfter int64
+	stallAfter atomic.Int64
 	written    atomic.Int64
 	closed     atomic.Bool
+	// noDeadlines makes it refuse deadlines, as some wrapped sockets do.
+	noDeadlines bool
 }
 
 func (l *slowLink) Close() error {
@@ -936,7 +1043,12 @@ func (l *slowLink) Close() error {
 	return l.Conn.Close()
 }
 
+var errNoDeadlines = errors.New("slowLink: no deadlines")
+
 func (l *slowLink) SetWriteDeadline(t time.Time) error {
+	if l.noDeadlines {
+		return errNoDeadlines
+	}
 	l.mu.Lock()
 	l.deadline = t
 	l.mu.Unlock()
@@ -944,6 +1056,9 @@ func (l *slowLink) SetWriteDeadline(t time.Time) error {
 }
 
 func (l *slowLink) SetDeadline(t time.Time) error {
+	if l.noDeadlines {
+		return errNoDeadlines
+	}
 	l.mu.Lock()
 	l.deadline = t
 	l.mu.Unlock()
@@ -951,7 +1066,7 @@ func (l *slowLink) SetDeadline(t time.Time) error {
 }
 
 func (l *slowLink) Write(b []byte) (int, error) {
-	for l.stallAfter > 0 && l.written.Load() >= l.stallAfter {
+	for a := l.stallAfter.Load(); a > 0 && l.written.Load() >= a; a = l.stallAfter.Load() {
 		l.mu.Lock()
 		dl := l.deadline
 		l.mu.Unlock()
@@ -995,13 +1110,28 @@ func slowServerLink(t *testing.T) func() *slowLink {
 	return stallingServerLink(t, 0)
 }
 
+// deadlineFreeServerLink is slowServerLink for a socket that refuses
+// deadlines, so the flush is bounded by its watchdog instead.
+func deadlineFreeServerLink(t *testing.T) func() *slowLink {
+	t.Helper()
+	got := make(chan *slowLink, 1)
+	startHooks.wrapServer = func(c net.Conn) net.Conn {
+		l := &slowLink{Conn: c, noDeadlines: true}
+		got <- l
+		return l
+	}
+	t.Cleanup(func() { startHooks.wrapServer = nil })
+	return func() *slowLink { return <-got }
+}
+
 // stallingServerLink is slowServerLink with stallAfter set: more than the
 // schedule itself sends, so it is the flush that stalls.
 func stallingServerLink(t *testing.T, stallAfter int64) func() *slowLink {
 	t.Helper()
 	got := make(chan *slowLink, 1)
 	startHooks.wrapServer = func(c net.Conn) net.Conn {
-		l := &slowLink{Conn: c, stallAfter: stallAfter}
+		l := &slowLink{Conn: c}
+		l.stallAfter.Store(stallAfter)
 		got <- l
 		return l
 	}
@@ -1274,9 +1404,11 @@ func TestStartShapingAwaitDeliveryWaitsForAnInflightRecord(t *testing.T) {
 func TestStartShapingWriteQueuesAtMostTheBound(t *testing.T) {
 	sc := stalledServer(t)
 	sc.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
-	n, err := sc.Write(make([]byte, 3*startMaxQueued))
-	if !errors.Is(err, os.ErrDeadlineExceeded) || n != startMaxQueued {
-		t.Fatalf("Write took %d bytes with %v, want %d and a deadline error", n, err, startMaxQueued)
+	// The bound itself, not startMaxQueued: it is what a connection may hold.
+	const bound = 256 << 10
+	n, err := sc.Write(make([]byte, 3*bound))
+	if !errors.Is(err, os.ErrDeadlineExceeded) || n != bound {
+		t.Fatalf("Write took %d bytes with %v, want %d and a deadline error", n, err, bound)
 	}
 	sc.start.mu.Lock()
 	queued := len(sc.start.out)

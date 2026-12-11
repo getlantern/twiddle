@@ -27,6 +27,9 @@ func newGateConn() *gateConn {
 	return &gateConn{entered: make(chan struct{}), release: make(chan struct{})}
 }
 
+// The embedded Conn is nil: Close sets a write deadline before close_notify.
+func (c *gateConn) SetWriteDeadline(time.Time) error { return nil }
+
 func (c *gateConn) Write(b []byte) (int, error) {
 	c.mu.Lock()
 	first := !c.gated

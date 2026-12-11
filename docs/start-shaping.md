@@ -195,7 +195,8 @@ from a local server, 30 samples per transport interleaved in rounds:
   lost. It waits at most `startCloseWait` (5 s) for the schedule itself to
   end. Once it has, it waits for the flush of what is left, as closing a TLS
   connection delivers what Write handed the kernel: the flush fails by
-  itself if the peer stops taking it. A server's credential counts as queued
+  itself if the peer stops taking it, or falls below its floor rate. Its
+  close_notify is bounded too, by `closeNotifyWait` (5 s). A server's credential counts as queued
   until its schedule has sent it, so a server that closes at once does not
   cut off the client's rotation. With nothing queued it does not wait. Later
   Writes fail and waiting Reads return. If the peer has not taken the data
@@ -207,8 +208,12 @@ from a local server, 30 samples per transport interleaved in rounds:
 - Deadlines set during the schedule are held. The read deadline reaches the
   socket when the schedule stops reading. The write deadline reaches it once
   the data the schedule left queued is written, since that data's Writes
-  have already returned success. That write is bounded by `startTimeout`
-  renewed before each batch it writes, so a peer that is still taking it,
-  however slowly, is never cut off, and one that takes nothing for
-  `startTimeout` fails it. A Write behind it waits under its own write
-  deadline.
+  have already returned success. Its deadline is an idle one: `startTimeout`,
+  renewed before each write and whenever a write timed out having made
+  progress, so a slow peer that is still taking the data is not cut off and
+  one that takes nothing for `startTimeout` is. On a socket that refuses
+  deadlines a watchdog does the same, renewed between writes. So that a peer
+  taking a byte now and then cannot hold it for ever, the flush must also
+  average `startMinFlushRate` (1 KB/s): with `startMaxQueued` queued, about
+  four and a half minutes in all. A Write behind it waits under its own
+  write deadline.
