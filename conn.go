@@ -494,8 +494,8 @@ func (c *Conn) flushAs(typ byte, data *gather) error {
 
 // writeRaw writes b to the socket. With beforeWrite set, a write that times out
 // having made progress goes on with the rest, so the deadline bounds how long
-// the peer takes nothing rather than how long b takes. The caller must hold
-// wireMu.
+// the peer takes nothing, give or take one deadline, rather than how long b
+// takes. The caller must hold wireMu.
 func (c *Conn) writeRaw(b []byte) error {
 	if c.beforeWrite != nil && !c.beforeWrite() {
 		return os.ErrDeadlineExceeded
@@ -738,6 +738,7 @@ func (c *Conn) release(bp *[]byte) {
 // which would wait behind the schedule's own writes, and closing the socket
 // ends the schedule.
 func (c *Conn) Close() error {
+	forced := false
 	c.closeOnce.Do(func() {
 		if s := c.start; s != nil {
 			delivered := s.awaitDelivery()
@@ -745,14 +746,19 @@ func (c *Conn) Close() error {
 				return
 			}
 		}
-		// Bounded, so a peer that stopped reading cannot hold Close.
-		if c.raw.SetWriteDeadline(time.Now().Add(closeNotifyWait)) != nil {
-			t := time.AfterFunc(closeNotifyWait, func() { c.raw.Close() })
-			defer t.Stop()
-		}
+		// Bounded, so a peer that stopped reading cannot hold Close. A timer
+		// that closes the socket rather than a write deadline, which is the
+		// caller's and which it could change meanwhile.
+		t := time.AfterFunc(closeNotifyWait, func() { c.raw.Close() })
 		_ = c.writeSized(contentAlert, []byte{alertWarning, alertCloseNotify}, closeNotifyWire)
+		forced = !t.Stop()
 	})
-	return c.raw.Close()
+	err := c.raw.Close()
+	if forced {
+		// The timer closed it, as this would have.
+		return nil
+	}
+	return err
 }
 
 func (c *Conn) LocalAddr() net.Addr  { return c.raw.LocalAddr() }

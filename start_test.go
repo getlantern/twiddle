@@ -804,15 +804,13 @@ func TestStartShapingTheFlushWaitsForASlowPeerWithoutDeadlines(t *testing.T) {
 	}
 }
 
-// A peer that keeps taking data, but too slowly to finish at
-// startMinFlushRate, is cut off, and Close does not wait on it past that.
+// A peer that keeps taking data, but too slowly to finish within the
+// flush's ceiling, is cut off by the flush itself, with no Close to do it.
 func TestStartShapingTheFlushHasAFloorRate(t *testing.T) {
 	slowSchedule(t)
 	startTimeoutFor(t, time.Second)
 	defer func(r int) { startMinFlushRate = r }(startMinFlushRate)
 	startMinFlushRate = 1 << 20 // the link manages about 100 KB/s
-	defer func(d time.Duration) { startCloseWait = d }(startCloseWait)
-	startCloseWait = 200 * time.Millisecond
 	link := slowServerLink(t)
 	e, err := startPair(t, longModel, longModel)
 	if err != nil || e.serverErr != nil {
@@ -822,18 +820,8 @@ func TestStartShapingTheFlushHasAFloorRate(t *testing.T) {
 	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
 		t.Fatal(err)
 	}
-	closed := make(chan struct{})
 	start := time.Now()
-	go func() { e.server.Close(); close(closed) }()
-	select {
-	case <-closed:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close waited on a flush below the floor rate")
-	}
-	// startTimeout plus a quarter second for 256 KiB at 1 MiB/s.
-	if d := time.Since(start); d > 3*time.Second {
-		t.Fatalf("Close took %v", d)
-	}
+	e.client.SetReadDeadline(start.Add(10 * time.Second))
 	buf := make([]byte, 32<<10)
 	got := 0
 	for {
@@ -843,8 +831,35 @@ func TestStartShapingTheFlushHasAFloorRate(t *testing.T) {
 			break
 		}
 	}
-	if got >= startMaxQueued {
-		t.Fatalf("a flush below the floor rate delivered all %d bytes", got)
+	// The ceiling is startTimeout and a quarter second, from the flush's start.
+	if d := time.Since(start); got >= startMaxQueued || d > 3*time.Second {
+		t.Fatalf("got %d of %d bytes over %v: the flush outlived its ceiling", got, startMaxQueued, d)
+	}
+}
+
+// On a socket that refuses deadlines, a flush the peer takes nothing of is
+// ended by the watchdog closing the socket, and Close does not hang behind it.
+func TestStartShapingABlockedFlushWithoutDeadlinesEnds(t *testing.T) {
+	slowSchedule(t)
+	startTimeoutFor(t, time.Second)
+	defer func(d time.Duration) { startCloseWait = d }(startCloseWait)
+	startCloseWait = 200 * time.Millisecond
+	link := deadlineFreeServerLink(t)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	l := link()
+	l.stallAfter.Store(l.written.Load() + 8<<10)
+	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { e.server.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close hung behind a stalled flush on a socket without deadlines")
 	}
 }
 
@@ -865,6 +880,31 @@ func TestStartShapingCloseNotifyIsBounded(t *testing.T) {
 	go func() { e.server.Close(); close(done) }()
 	select {
 	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung writing close_notify to a peer that stopped reading")
+	}
+}
+
+// The same on a socket that refuses deadlines.
+func TestStartShapingCloseNotifyIsBoundedWithoutDeadlines(t *testing.T) {
+	slowSchedule(t)
+	defer func(d time.Duration) { closeNotifyWait = d }(closeNotifyWait)
+	closeNotifyWait = 300 * time.Millisecond
+	link := deadlineFreeServerLink(t)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	l := link()
+	waitStart(t, e.client, e.server)
+	l.stallAfter.Store(1)
+	done := make(chan error, 1)
+	go func() { done <- e.server.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close returned %v once its bound closed the socket", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close hung writing close_notify to a peer that stopped reading")
 	}

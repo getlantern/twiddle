@@ -208,12 +208,14 @@ from a local server, 30 samples per transport interleaved in rounds:
 - Deadlines set during the schedule are held. The read deadline reaches the
   socket when the schedule stops reading. The write deadline reaches it once
   the data the schedule left queued is written, since that data's Writes
-  have already returned success. Its deadline is an idle one: `startTimeout`,
-  renewed before each write and whenever a write timed out having made
-  progress, so a slow peer that is still taking the data is not cut off and
-  one that takes nothing for `startTimeout` is. On a socket that refuses
-  deadlines a watchdog does the same, renewed between writes. So that a peer
-  taking a byte now and then cannot hold it for ever, the flush must also
-  average `startMinFlushRate` (1 KB/s): with `startMaxQueued` queued, about
-  four and a half minutes in all. A Write behind it waits under its own
-  write deadline.
+  have already returned success. Its deadline is `startTimeout`, renewed
+  before each write and whenever a write timed out having made progress, so
+  a slow peer that is still taking the data is not cut off. A socket does
+  not say when a write last made progress, so a peer that takes nothing is
+  cut off after between one and two `startTimeout`. On a socket that refuses
+  deadlines a watchdog closes it instead, renewed between writes only. So
+  that a peer taking a byte now and then cannot hold it for ever, the flush
+  has `startTimeout` plus a second per `startMinFlushRate` (1 KiB) of what
+  it has to deliver, in all: with `startMaxQueued` queued, about four and
+  three-quarter minutes. A Write behind it waits under its own write
+  deadline.

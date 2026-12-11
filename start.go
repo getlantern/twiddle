@@ -94,12 +94,12 @@ var startGrace = 5 * time.Millisecond
 // hold the connection. A variable for tests.
 var startTimeout = 30 * time.Second
 
-// startMinFlushRate is the slowest average, in bytes a second, at which the
-// flush after the schedule may deliver what Writes queued. Its deadline is
-// renewed while the peer takes data, so without this a peer that took a byte
-// now and then could hold the flush, and Close behind it, for ever. With
-// startMaxQueued queued it allows about four and a half minutes. A variable
-// for tests.
+// startMinFlushRate sets how long the flush after the schedule may take in
+// all: startTimeout, plus a second for every startMinFlushRate bytes it has
+// to deliver. Its deadline is renewed while the peer takes data, so without
+// this a peer that took a byte now and then could hold the flush, and Close
+// behind it, for ever. With startMaxQueued queued it allows about four and
+// three-quarter minutes. A variable for tests.
 var startMinFlushRate = 1 << 10
 
 // startCloseWait bounds how long Close waits for the schedule to end. A live
@@ -347,11 +347,12 @@ func (c *Conn) runStart(s *startShaping) {
 	s.mu.Unlock()
 	if s.flushing {
 		// A peer that stops reading would otherwise hold the flush, and Close
-		// behind it, with no deadline at all. The deadline is an idle one,
-		// renewed before each write and whenever a write that timed out had
-		// made progress, so a slow peer that is still taking what Writes
-		// queued is not cut off: one that takes nothing for s.timeout is, and
-		// so is one too slow to finish by ceiling.
+		// behind it, with no deadline at all. The deadline is renewed before
+		// each write and whenever a write that timed out had made progress,
+		// so a slow peer that is still taking what Writes queued is not cut
+		// off. A socket does not say when a write last made progress, so one
+		// that takes nothing is cut off after between one and two s.timeout,
+		// and one too slow to finish by ceiling is cut off then.
 		next := func() (time.Duration, bool) {
 			left := time.Until(ceiling)
 			return min(s.timeout, left), left > 0
