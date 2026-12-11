@@ -103,8 +103,8 @@ var startTimeout = 30 * time.Second
 var startMinFlushRate = 1 << 10
 
 // flushEndGrace is how long past the flush's ceiling Close waits for it to
-// report how it ended. A variable for tests.
-var flushEndGrace = time.Second
+// report how it ended. Each schedule takes it when it starts.
+const flushEndGrace = time.Second
 
 // startCloseWait bounds how long Close waits for the schedule to end. A live
 // peer finishes it within a few round trips, so this is only reached when it

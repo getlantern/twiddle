@@ -729,6 +729,9 @@ func TestStartShapingTheFlushWaitsForASlowPeer(t *testing.T) {
 		t.Fatalf("client %v, server %v", err, e.serverErr)
 	}
 	link().paced.Store(true)
+	if e.server.start.endGrace != flushEndGrace {
+		t.Fatalf("schedule's grace %v, want flushEndGrace %v", e.server.start.endGrace, flushEndGrace)
+	}
 	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
 		t.Fatal(err)
 	}
@@ -856,8 +859,9 @@ func TestStartShapingTheFlushCeilingIncludesTheTimeout(t *testing.T) {
 	}
 	start := time.Now()
 	readAll(t, e.client, startMaxQueued)
-	// Timed from the Write, so the schedule's tail is in it too: 2 s leaves
-	// room for that and still exceeds the size allowance by a margin.
+	// A guard that the link is as slow as the test needs, not a measure of
+	// the flush alone: the schedule's tail is in it too. A ceiling without
+	// startTimeout would cut the flush off and fail readAll above.
 	if d := time.Since(start); d < 2*time.Second {
 		t.Fatalf("read it all in %v: within the size allowance alone", d)
 	}
@@ -888,7 +892,9 @@ func TestStartShapingCloseGivesUpAfterTheGrace(t *testing.T) {
 	if s.awaitDelivery() {
 		t.Fatal("awaitDelivery reported delivery of a flush still running")
 	}
-	if d := time.Since(start); d > 2*time.Second {
+	// Well under flushEndGrace, so a wait on that rather than the
+	// schedule's own grace fails.
+	if d := time.Since(start); d > 700*time.Millisecond {
 		t.Fatalf("awaitDelivery waited %v past the ceiling, want about the grace", d)
 	}
 }
