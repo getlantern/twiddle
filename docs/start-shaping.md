@@ -104,6 +104,16 @@ keys. The draws never cross the wire, and every connection's differ.
 - **After the schedule,** queued data goes out through the `Shaper`, and
   reads and writes pass straight through. The schedule runs on its own
   goroutine, bounded by `startTimeout` (30 s).
+- **Timing across the schedule.** A Write during the schedule returns at
+  once, but its data waits for the schedule's turns, so the time from a Write
+  to its reply includes them: about four extra round trips on a new
+  connection. `Conn.WaitStart` waits for the schedule to end, however it
+  ended, so a caller measuring latency, such as a probe, calls it before its
+  first Write and times the connection rather than its opening. It does not
+  wait for what is written after the schedule: what earlier Writes queued,
+  and on the server any of the credential the schedule had no room for. A
+  schedule that failed shows on the next Write, and on Reads once what
+  arrived before the failure has been read.
 
 ## StartSizes
 

@@ -2,6 +2,7 @@ package twiddle
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -140,8 +141,9 @@ func scheduled(records []int) (client, server []int) {
 	return client, server
 }
 
-// waitStart waits for both ends' schedules to end.
-func waitStart(t *testing.T, conns ...*Conn) {
+// waitFlushed waits for each schedule to end and what it left queued to be
+// written, unlike Conn.WaitStart, which waits for the schedule alone.
+func waitFlushed(t *testing.T, conns ...*Conn) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for _, c := range conns {
@@ -160,7 +162,7 @@ func TestStartShapingSendsTheScheduleAndRotatesTheCredential(t *testing.T) {
 	if err != nil || e.serverErr != nil {
 		t.Fatalf("client %v, server %v", err, e.serverErr)
 	}
-	waitStart(t, e.client, e.server)
+	waitFlushed(t, e.client, e.server)
 
 	records := startRecords(model)
 	// The two max-size packets and the 300 after them are one record, as are
@@ -467,7 +469,7 @@ func TestStartShapingWriteDeadlineDoesNotFailQueuedWrites(t *testing.T) {
 	if _, err := io.ReadFull(e.server, got); err != nil || got[0] != 'a' {
 		t.Fatalf("server read %q, %v", got, err)
 	}
-	waitStart(t, e.client)
+	waitFlushed(t, e.client)
 	// Once the schedule has ended, the deadline is the socket's.
 	if _, err := e.client.Write([]byte("b")); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("write after the deadline returned %v", err)
@@ -986,7 +988,7 @@ func TestStartShapingCloseNotifyIsBounded(t *testing.T) {
 		t.Fatalf("client %v, server %v", err, e.serverErr)
 	}
 	l := link()
-	waitStart(t, e.client, e.server)
+	waitFlushed(t, e.client, e.server)
 	l.stallAfter.Store(1)
 	done := make(chan struct{})
 	go func() { e.server.Close(); close(done) }()
@@ -1021,7 +1023,7 @@ func TestStartShapingCloseNotifyIsBoundedWithoutDeadlines(t *testing.T) {
 		t.Fatalf("client %v, server %v", err, e.serverErr)
 	}
 	l := link()
-	waitStart(t, e.client, e.server)
+	waitFlushed(t, e.client, e.server)
 	l.stallAfter.Store(1)
 	done := make(chan error, 1)
 	go func() { done <- e.server.Close() }()
@@ -1786,5 +1788,142 @@ func TestStartShapingAnEmptyWriteDoesNotWaitItsTurn(t *testing.T) {
 	s.writing.Store(true)
 	if n, err := (&Conn{start: s}).write(gather{}); n != 0 || err != nil {
 		t.Fatalf("empty Write returned %d, %v", n, err)
+	}
+}
+
+// longerModel runs long enough, with slowSchedule, to be still running when
+// startPair returns.
+func longerModel() fixedModel {
+	var m fixedModel
+	for range 20 {
+		m = append(m, 100, -200)
+	}
+	return m
+}
+
+// stillRunning fails t unless c's schedule is running.
+func stillRunning(t *testing.T, c *Conn) {
+	t.Helper()
+	c.start.mu.Lock()
+	defer c.start.mu.Unlock()
+	if !c.start.running {
+		t.Fatal("the schedule ended before the test could use it")
+	}
+}
+
+func TestStartShapingWaitStartWaitsForTheSchedule(t *testing.T) {
+	slowSchedule(t)
+	e, err := startPair(t, longerModel(), longerModel())
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	stillRunning(t, e.client)
+	stillRunning(t, e.server)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, c := range []*Conn{e.client, e.server} {
+		if err := c.WaitStart(ctx); err != nil {
+			t.Fatal(err)
+		}
+		c.start.mu.Lock()
+		running := c.start.running
+		c.start.mu.Unlock()
+		if running {
+			t.Fatal("WaitStart returned while the schedule was running")
+		}
+	}
+}
+
+func TestStartShapingWaitStartHonoursItsContext(t *testing.T) {
+	slowSchedule(t)
+	e, err := startPair(t, longerModel(), longerModel())
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	stillRunning(t, e.server)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := e.server.WaitStart(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitStart with a cancelled context during the schedule: %v", err)
+	}
+}
+
+// A schedule that fails ends the wait, and shows on the next Read.
+func TestStartShapingWaitStartEndsWithAFailedSchedule(t *testing.T) {
+	slowSchedule(t)
+	e, err := startPair(t, longerModel(), longerModel())
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	stillRunning(t, e.server)
+	e.client.raw.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.server.WaitStart(ctx); err != nil {
+		t.Fatalf("WaitStart on a schedule whose peer went away: %v", err)
+	}
+	if _, err := e.server.Read(make([]byte, 1)); err == nil {
+		t.Fatal("a Read after a failed schedule succeeded")
+	}
+}
+
+func TestStartSizesWaitStartReturnsAtOnce(t *testing.T) {
+	e, err := startPairIn(t, StartSizes, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, c := range []*Conn{e.client, e.server} {
+		if err := c.WaitStart(ctx); err != nil {
+			t.Fatalf("WaitStart without a schedule: %v", err)
+		}
+	}
+}
+
+// A schedule that has ended is reported as such even to a done context.
+func TestStartShapingWaitStartAfterTheSchedulePrefersItsEnd(t *testing.T) {
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	waitFlushed(t, e.client, e.server)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 50 {
+		if err := e.client.WaitStart(ctx); err != nil {
+			t.Fatalf("WaitStart after the schedule, with a done context: %v", err)
+		}
+	}
+}
+
+// WaitStart waits for the schedule alone, not for what it left queued: a peer
+// that stops reading holds the flush, not the wait.
+func TestStartShapingWaitStartDoesNotWaitForTheFlush(t *testing.T) {
+	slowSchedule(t)
+	startTimeoutFor(t, 3*time.Second)
+	stallingServerLink(t, 8<<10)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	stillRunning(t, e.server)
+	// Queued during the schedule, for a client that takes none of it: the
+	// flush blocks once the schedule ends.
+	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := e.server.WaitStart(ctx); err != nil {
+		t.Fatalf("WaitStart behind a blocked flush: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("WaitStart returned only once its context ran out")
+	}
+	select {
+	case <-e.server.start.done:
+		t.Fatal("the flush ended, so the test proves nothing")
+	default:
 	}
 }

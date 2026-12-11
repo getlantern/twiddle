@@ -2,6 +2,7 @@ package twiddle
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -270,6 +271,8 @@ type startShaping struct {
 	handedOut atomic.Bool
 	// timedOut is set when the watchdog ends the schedule.
 	timedOut atomic.Bool
+	// ended is closed once running is false, however the schedule ended.
+	ended chan struct{}
 	// done is closed once the schedule has ended and flushed, or failed.
 	done chan struct{}
 
@@ -290,6 +293,37 @@ type startShaping struct {
 	flushed, readOver atomic.Bool
 }
 
+// WaitStart waits until the start-shaping schedule has ended, however it
+// ended, or ctx is done. It returns ctx's error in the second case, and nil
+// otherwise, at once on a connection without a schedule: a schedule that
+// failed shows on the connection's Writes, and on its Reads once what arrived
+// before the failure has been read.
+//
+// A Write during the schedule returns at once, but its data waits for the
+// schedule's turns, so the time from a Write to its reply includes them. A
+// caller timing that, such as a latency probe on a new connection, calls
+// WaitStart before its first Write, so that it times the connection rather
+// than its opening. WaitStart does not wait for what is written once the
+// schedule ends, ahead of later Writes: what earlier Writes queued, and on the
+// server any of the credential the schedule had no room for.
+func (c *Conn) WaitStart(ctx context.Context) error {
+	s := c.start
+	if s == nil {
+		return nil
+	}
+	select {
+	case <-s.ended:
+	case <-ctx.Done():
+	}
+	// An ended schedule wins over a done ctx, whichever select picked.
+	select {
+	case <-s.ended:
+		return nil
+	default:
+		return ctx.Err()
+	}
+}
+
 // startSchedule starts running records on c. hs is the server's credential
 // stream. It must be called before c is handed out.
 func (c *Conn) startSchedule(records []int, client bool, hs []byte) {
@@ -303,6 +337,7 @@ func (c *Conn) startSchedule(records []int, client bool, hs []byte) {
 		running:      true,
 		hs:           hs,
 		credReady:    make(chan struct{}),
+		ended:        make(chan struct{}),
 		done:         make(chan struct{}),
 	}
 	s.handedOut.Store(!client)
@@ -354,6 +389,7 @@ func (c *Conn) runStart(s *startShaping) {
 	s.rdlApplied.Store(true)
 	s.cond.Broadcast()
 	s.mu.Unlock()
+	close(s.ended)
 	if s.flushing {
 		// A peer that stops reading would otherwise hold the flush, and Close
 		// behind it, with no deadline at all. The deadline is renewed before
