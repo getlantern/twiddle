@@ -672,8 +672,9 @@ func (s *startShaping) awaitDelivery() bool {
 		}
 		if !s.waitLocked(dl) {
 			// The schedule may have ended in time, and the flush begun,
-			// between the wait expiring and this waking.
-			if s.flushing && !s.running && time.Now().Before(flushEnd) {
+			// between the wait expiring and this waking: flushUntil is set
+			// only then, so it is read again here.
+			if s.flushing && !s.running && time.Now().Before(s.flushUntil.Add(s.endGrace)) {
 				continue
 			}
 			return false

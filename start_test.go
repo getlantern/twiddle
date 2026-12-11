@@ -884,6 +884,38 @@ func TestStartShapingCloseWaitsAGracePastTheCeiling(t *testing.T) {
 	}
 }
 
+// Close's wait for the schedule can expire just as the schedule hands off to
+// the flush. The flush has just begun, so Close must go on to wait for it.
+// Holding the lock across the timer's expiry makes the waiter see the expiry
+// with the flush already under way. Which of the timer and the handoff wakes
+// the waiter first varies, so this tries it many times.
+func TestStartShapingCloseWaitsForAFlushBegunAsItsWaitExpired(t *testing.T) {
+	defer func(d time.Duration) { startCloseWait = d }(startCloseWait)
+	startCloseWait = 30 * time.Millisecond
+	for range 20 {
+		s := &startShaping{running: true, endGrace: time.Second, done: make(chan struct{})}
+		s.out = []byte{1}
+		s.cond = sync.NewCond(&s.mu)
+		go func() {
+			time.Sleep(10 * time.Millisecond)
+			s.mu.Lock()
+			time.Sleep(40 * time.Millisecond) // the waiter's timer fires meanwhile
+			s.running, s.flushing, s.out = false, true, nil
+			s.flushUntil = time.Now().Add(time.Second)
+			s.cond.Broadcast()
+			s.mu.Unlock()
+			time.Sleep(20 * time.Millisecond)
+			s.mu.Lock()
+			s.flushing = false
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		}()
+		if !s.awaitDelivery() {
+			t.Fatal("awaitDelivery gave up on a flush begun as its wait for the schedule expired")
+		}
+	}
+}
+
 // ...and no longer than that for one that never reports.
 func TestStartShapingCloseGivesUpAfterTheGrace(t *testing.T) {
 	s := &startShaping{flushing: true, flushUntil: time.Now(), endGrace: 200 * time.Millisecond, done: make(chan struct{})}
