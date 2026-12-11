@@ -886,9 +886,11 @@ func TestStartShapingCloseWaitsAGracePastTheCeiling(t *testing.T) {
 
 // Close's wait for the schedule can expire just as the schedule hands off to
 // the flush. The flush has just begun, so Close must go on to wait for it.
-// Holding the lock across the timer's expiry makes the waiter see the expiry
-// with the flush already under way. Which of the timer and the handoff wakes
-// the waiter first varies, so this tries it many times.
+// The worker takes the lock once the waiter is waiting (closing is set under
+// the lock just before), and holds it past the waiter's deadline, so the
+// timer has fired by the time the handoff happens. Which of the timer and the
+// handoff then wakes the waiter first varies, so this tries it many times;
+// with the fix both orders deliver.
 func TestStartShapingCloseWaitsForAFlushBegunAsItsWaitExpired(t *testing.T) {
 	defer func(d time.Duration) { startCloseWait = d }(startCloseWait)
 	startCloseWait = 30 * time.Millisecond
@@ -897,9 +899,15 @@ func TestStartShapingCloseWaitsForAFlushBegunAsItsWaitExpired(t *testing.T) {
 		s.out = []byte{1}
 		s.cond = sync.NewCond(&s.mu)
 		go func() {
-			time.Sleep(10 * time.Millisecond)
-			s.mu.Lock()
-			time.Sleep(40 * time.Millisecond) // the waiter's timer fires meanwhile
+			for {
+				s.mu.Lock()
+				if s.closing {
+					break // holding the lock, with the waiter in its wait
+				}
+				s.mu.Unlock()
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(2 * startCloseWait) // the waiter's deadline passes
 			s.running, s.flushing, s.out = false, true, nil
 			s.flushUntil = time.Now().Add(time.Second)
 			s.cond.Broadcast()
@@ -948,12 +956,22 @@ func TestStartShapingABlockedFlushWithoutDeadlinesEnds(t *testing.T) {
 	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
 		t.Fatal(err)
 	}
+	// The watchdog, not Close, must end it: the schedule's goroutine ends with
+	// no Close at all.
+	select {
+	case <-e.server.start.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a stalled flush on a socket without deadlines never ended")
+	}
+	if l.stalls.Load() == 0 {
+		t.Fatal("the flush never stalled, so the test proves nothing")
+	}
 	done := make(chan struct{})
 	go func() { e.server.Close(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close hung behind a stalled flush on a socket without deadlines")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung after the flush had ended")
 	}
 }
 

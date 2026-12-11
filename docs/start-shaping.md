@@ -215,7 +215,8 @@ from a local server, 30 samples per transport interleaved in rounds:
   flush's ceiling, below. A socket does not say when a write last made
   progress, so a peer that takes nothing is cut off after about one to two
   `startTimeout`, or at the ceiling if that comes first. On a socket that refuses
-  deadlines a watchdog closes it instead, renewed between writes only. So
+  deadlines a watchdog closes it instead, renewed between writes only, so
+  there each write, of up to 64 KiB, must finish within `startTimeout`. So
   that a peer taking a byte now and then cannot hold it for ever, the flush
   has a ceiling of `startTimeout` plus a second per `startMinFlushRate`
   (1 KiB) of what it has to deliver: with `startMaxQueued` queued, about
