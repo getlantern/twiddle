@@ -264,7 +264,7 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 			return nil, nil, err
 		}
 	case cfg.StartShaping != nil:
-		plan, err := startPlan(cfg.StartShaping, sess.StartSeed)
+		plan, err := StartPlan(cfg.StartShaping, sess.StartSeed)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -425,7 +425,7 @@ func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 		}
 		return conn, nil
 	case cfg.StartShaping != nil:
-		plan, err := startPlan(cfg.StartShaping, sess.StartSeed)
+		plan, err := StartPlan(cfg.StartShaping, sess.StartSeed)
 		if err != nil {
 			return nil, err
 		}

@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -118,10 +119,11 @@ var errStartEmpty = errors.New("twiddle: start-shaping model draws no packets")
 
 // StartPlan is the records, by signed size and positive from the client, that
 // a StartSchedule connection using m exchanges when its opening derives seed.
-// Both ends derive it and check each record against it, so it is part of
-// StartSchedule's wire protocol: a change to it for some model and seed breaks
-// the connections between ends on either side of that change that draw that
-// seed. Callers pin it to catch such a change. StartSizes has no shared plan,
+// Both ends derive it and check the records each expects during the
+// schedule against it, so it is part of StartSchedule's wire protocol: a
+// change to it for some model and seed can break the connections between ends
+// on either side of that change that draw that seed, when they reach a record
+// the two plan differently. Callers pin it to catch such a change. StartSizes has no shared plan,
 // since each end's draws are its own. It fails for a nil model, or one that
 // draws no packets.
 func StartPlan(m StartModel, seed [32]byte) ([]int, error) {
@@ -150,7 +152,9 @@ func startPlan(m StartModel, seed [32]byte) ([]int, error) {
 		}
 	}
 	// Rare: bring each packet within range, keeping its direction, and make
-	// the first the client's.
+	// the first the client's. The model may share the slice it returned, so
+	// work on a copy.
+	packets = slices.Clone(packets)
 	if len(packets) > 0 && packets[0] < 0 {
 		packets[0] = -packets[0]
 	}

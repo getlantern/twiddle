@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/getlantern/twiddle/shapingmodel"
@@ -49,5 +50,24 @@ func TestStartPlanFailsWithoutAModel(t *testing.T) {
 	}
 	if plan, err := StartPlan(fixedModel{}, seed); err == nil {
 		t.Fatalf("plan %v from a model that draws nothing", plan)
+	}
+}
+
+// sharedModel returns the same slice from every draw, as a model backed by a
+// fixed table might.
+type sharedModel []int
+
+func (m sharedModel) Schedule(*rand.Rand, int, bool) []int { return m }
+func (m sharedModel) Next(*rand.Rand, int, int, bool) int  { return 0 }
+
+func TestStartPlanLeavesTheModelsSliceAlone(t *testing.T) {
+	// A server packet first and one too small, so every draw needs bringing
+	// into range.
+	m := sharedModel{-100, 5}
+	if _, err := StartPlan(m, [32]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if m[0] != -100 || m[1] != 5 {
+		t.Fatalf("StartPlan rewrote the model's slice: %v", []int(m))
 	}
 }

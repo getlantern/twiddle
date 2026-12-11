@@ -124,9 +124,9 @@ results above.
 
 ## Compatibility
 
-Start shaping changes the wire, and both ends must agree on the model and the
-mode, through their provisioned config, as they already must on the cover
-profile. lantern-box exposes it as a separate protocol type, `twiddle2`, with
+Start shaping changes the wire, and both ends must agree on the mode, through
+their provisioned config, as they already must on the cover profile. In
+schedule mode they must also agree on the plan, and so on the model. lantern-box exposes it as a separate protocol type, `twiddle2`, with
 the mode as an option, so the bandit can compare twiddle and each mode as
 separate tracks. In schedule mode the plan is part of the protocol, so a
 change to the model, the sampler or the planner that plans differently needs
