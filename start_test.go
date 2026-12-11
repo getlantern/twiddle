@@ -1896,3 +1896,34 @@ func TestStartShapingWaitStartAfterTheSchedulePrefersItsEnd(t *testing.T) {
 		}
 	}
 }
+
+// WaitStart waits for the schedule alone, not for what it left queued: a peer
+// that stops reading holds the flush, not the wait.
+func TestStartShapingWaitStartDoesNotWaitForTheFlush(t *testing.T) {
+	slowSchedule(t)
+	startTimeoutFor(t, 3*time.Second)
+	stallingServerLink(t, 8<<10)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	stillRunning(t, e.server)
+	// Queued during the schedule, for a client that takes none of it: the
+	// flush blocks once the schedule ends.
+	if _, err := e.server.Write(make([]byte, startMaxQueued)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := e.server.WaitStart(ctx); err != nil {
+		t.Fatalf("WaitStart behind a blocked flush: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("WaitStart returned only once its context ran out")
+	}
+	select {
+	case <-e.server.start.done:
+		t.Fatal("the flush ended, so the test proves nothing")
+	default:
+	}
+}
