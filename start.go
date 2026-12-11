@@ -234,6 +234,8 @@ type startShaping struct {
 	// startMinFlushRate, which minFlushRate holds from the schedule's start.
 	flushUntil   time.Time
 	minFlushRate int
+	// endGrace is flushEndGrace, from the schedule's start.
+	endGrace time.Duration
 	// inflight is set while the schedule writes a record next took from out
 	// or hs, which awaitDelivery must wait for.
 	inflight bool
@@ -297,6 +299,7 @@ func (c *Conn) startSchedule(records []int, client bool, hs []byte) {
 		grace:        startGrace,
 		timeout:      startTimeout,
 		minFlushRate: startMinFlushRate,
+		endGrace:     flushEndGrace,
 		running:      true,
 		hs:           hs,
 		credReady:    make(chan struct{}),
@@ -651,8 +654,8 @@ func (s *startShaping) setWriteDeadline(t time.Time) bool {
 // peer cannot stall Close by holding the schedule. Once the schedule has ended
 // and only the flush is left, it waits for the flush: Writes were told their
 // data was written, and the flush fails by itself when the peer stops taking
-// it, and until flushEndGrace past flushUntil at the latest. With nothing queued it returns at once.
-// It reports false if it gave up.
+// it, or at flushUntil. It waits at most endGrace past flushUntil. With
+// nothing queued it returns at once. It reports false if it gave up.
 func (s *startShaping) awaitDelivery() bool {
 	deadline := time.Now().Add(startCloseWait)
 	s.mu.Lock()
@@ -662,7 +665,7 @@ func (s *startShaping) awaitDelivery() bool {
 		// The flush's own deadline is flushUntil, so it has ended, one way
 		// or the other, very soon after: the grace lets a final write that
 		// made it in time be reported rather than cut off.
-		flushEnd := s.flushUntil.Add(flushEndGrace)
+		flushEnd := s.flushUntil.Add(s.endGrace)
 		dl := until(deadline)
 		if s.flushing && !s.running {
 			dl = until(flushEnd)

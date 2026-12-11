@@ -856,7 +856,9 @@ func TestStartShapingTheFlushCeilingIncludesTheTimeout(t *testing.T) {
 	}
 	start := time.Now()
 	readAll(t, e.client, startMaxQueued)
-	if d := time.Since(start); d < 1500*time.Millisecond {
+	// Timed from the Write, so the schedule's tail is in it too: 2 s leaves
+	// room for that and still exceeds the size allowance by a margin.
+	if d := time.Since(start); d < 2*time.Second {
 		t.Fatalf("read it all in %v: within the size allowance alone", d)
 	}
 }
@@ -864,9 +866,7 @@ func TestStartShapingTheFlushCeilingIncludesTheTimeout(t *testing.T) {
 // Close waits a grace past the flush's ceiling, which is also its last
 // deadline, for a final write that made it in time to be reported.
 func TestStartShapingCloseWaitsAGracePastTheCeiling(t *testing.T) {
-	defer func(d time.Duration) { flushEndGrace = d }(flushEndGrace)
-	flushEndGrace = 500 * time.Millisecond
-	s := &startShaping{flushing: true, flushUntil: time.Now(), done: make(chan struct{})}
+	s := &startShaping{flushing: true, flushUntil: time.Now(), endGrace: 500 * time.Millisecond, done: make(chan struct{})}
 	s.cond = sync.NewCond(&s.mu)
 	go func() {
 		time.Sleep(100 * time.Millisecond)
@@ -877,6 +877,19 @@ func TestStartShapingCloseWaitsAGracePastTheCeiling(t *testing.T) {
 	}()
 	if !s.awaitDelivery() {
 		t.Fatal("awaitDelivery gave up on a flush that ended within the grace")
+	}
+}
+
+// ...and no longer than that for one that never reports.
+func TestStartShapingCloseGivesUpAfterTheGrace(t *testing.T) {
+	s := &startShaping{flushing: true, flushUntil: time.Now(), endGrace: 200 * time.Millisecond, done: make(chan struct{})}
+	s.cond = sync.NewCond(&s.mu)
+	start := time.Now()
+	if s.awaitDelivery() {
+		t.Fatal("awaitDelivery reported delivery of a flush still running")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("awaitDelivery waited %v past the ceiling, want about the grace", d)
 	}
 }
 
