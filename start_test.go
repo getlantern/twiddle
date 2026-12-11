@@ -2,6 +2,7 @@ package twiddle
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -1786,5 +1787,85 @@ func TestStartShapingAnEmptyWriteDoesNotWaitItsTurn(t *testing.T) {
 	s.writing.Store(true)
 	if n, err := (&Conn{start: s}).write(gather{}); n != 0 || err != nil {
 		t.Fatalf("empty Write returned %d, %v", n, err)
+	}
+}
+
+func TestStartShapingWaitStartWaitsForTheSchedule(t *testing.T) {
+	slowSchedule(t)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	for _, c := range []*Conn{e.client, e.server} {
+		if err := c.WaitStart(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		c.start.mu.Lock()
+		running := c.start.running
+		c.start.mu.Unlock()
+		if running {
+			t.Fatal("WaitStart returned while the schedule was running")
+		}
+	}
+}
+
+func TestStartShapingWaitStartHonoursItsContext(t *testing.T) {
+	slowSchedule(t)
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := e.server.WaitStart(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitStart with a cancelled context during the schedule: %v", err)
+	}
+}
+
+func TestStartShapingWaitStartReportsAFailedSchedule(t *testing.T) {
+	slowSchedule(t)
+	var model fixedModel
+	for range 20 {
+		model = append(model, 100, -200)
+	}
+	e, err := startPair(t, model, model)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	e.client.raw.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.server.WaitStart(ctx); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitStart on a schedule whose peer went away: %v", err)
+	}
+}
+
+func TestStartSizesWaitStartReturnsAtOnce(t *testing.T) {
+	e, err := startPairIn(t, StartSizes, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, c := range []*Conn{e.client, e.server} {
+		if err := c.WaitStart(ctx); err != nil {
+			t.Fatalf("WaitStart without a schedule: %v", err)
+		}
+	}
+}
+
+// A schedule that has ended is reported as such even to a done context.
+func TestStartShapingWaitStartAfterTheSchedulePrefersItsEnd(t *testing.T) {
+	e, err := startPair(t, longModel, longModel)
+	if err != nil || e.serverErr != nil {
+		t.Fatalf("client %v, server %v", err, e.serverErr)
+	}
+	waitStart(t, e.client, e.server)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 50 {
+		if err := e.client.WaitStart(ctx); err != nil {
+			t.Fatalf("WaitStart after the schedule, with a done context: %v", err)
+		}
 	}
 }
