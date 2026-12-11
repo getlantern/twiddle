@@ -311,16 +311,15 @@ func (c *Conn) WaitStart(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
-	// An ended schedule wins over a done ctx, whichever select would pick.
+	select {
+	case <-s.ended:
+	case <-ctx.Done():
+	}
+	// An ended schedule wins over a done ctx, whichever select picked.
 	select {
 	case <-s.ended:
 		return nil
 	default:
-	}
-	select {
-	case <-s.ended:
-		return nil
-	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
