@@ -317,7 +317,7 @@ func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 	if hz := cfg.Replay.Horizon(); hz < maxAge {
 		return nil, fmt.Errorf("twiddle: replay horizon %v is shorter than ticket MaxAge %v", hz, maxAge)
 	}
-	rec, err := readRecord(raw)
+	rec, err := readClientHello(raw)
 	if err != nil {
 		return nil, ErrNotOurs
 	}
@@ -540,6 +540,87 @@ func readTickets(c *Conn) (*Credential, error) {
 	}
 	cred.FullTicket = append([]byte(nil), body[2:2+fl]...)
 	return cred, nil
+}
+
+// maxClientHelloBody bounds the body of the ClientHello a server reassembles.
+// It matches BoringSSL's 16 KiB, which many CDN cover sites run: such a server
+// rejects a larger hello at its header, and so does this one, rather than
+// reading on. Other stacks allow more (OpenSSL about 128 KiB, Go 64 KiB), so
+// no cap matches every cover. A harvested Chrome hello is a few KiB.
+const maxClientHelloBody = 16 << 10
+
+// maxClientHelloRecords bounds the records a ClientHello may span, so a peer
+// can't make the server read the hello a byte a record.
+const maxClientHelloRecords = 64
+
+// readClientHello reads the ClientHello from the handshake records at the
+// start of a connection. A client may split the message across records, as
+// TLS allows and every TLS server accepts, and a stream wrapper beneath the
+// client, such as glamour's, may do it for it, so this reads records until
+// the message is whole. It returns the message as one record, in the first
+// record's version, which is what ParseClientHello and Transcript take; a
+// client hashes its own hello as the one record it wrote, so the transcript
+// matches whatever records carried it. It stops at once, as a TLS server
+// would, on a record that isn't a 3.x handshake record, and on a hello whose
+// header declares more than maxClientHelloBody.
+func readClientHello(r io.Reader) ([]byte, error) {
+	var vers [2]byte
+	var msg []byte
+	for records := 0; ; records++ {
+		if records == maxClientHelloRecords {
+			return nil, fmt.Errorf("twiddle: ClientHello spans more than %d records", maxClientHelloRecords)
+		}
+		var hdr [recordHeaderLen]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return nil, err
+		}
+		if hdr[0] != contentHandshake || hdr[1] != 3 {
+			return nil, fmt.Errorf("twiddle: record type %d, version %#04x, mid-ClientHello", hdr[0], int(hdr[1])<<8|int(hdr[2]))
+		}
+		if records == 0 {
+			vers = [2]byte{hdr[1], hdr[2]}
+		}
+		n := int(binary.BigEndian.Uint16(hdr[3:5]))
+		if n == 0 || n > maxPlaintext {
+			return nil, fmt.Errorf("twiddle: handshake record length %d out of range", n)
+		}
+		// Read the payload, but check the handshake header as soon as it is
+		// all in, as a TLS server does, without reading on.
+		for left := n; left > 0; {
+			want := left
+			if len(msg) < 4 {
+				want = min(left, 4-len(msg))
+			}
+			start := len(msg)
+			msg = append(msg, make([]byte, want)...)
+			if _, err := io.ReadFull(r, msg[start:]); err != nil {
+				return nil, err
+			}
+			left -= want
+			if len(msg) < 4 {
+				continue
+			}
+			if msg[0] != 0x01 {
+				return nil, errors.New("twiddle: not a ClientHello")
+			}
+			if body := int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3]); body > maxClientHelloBody {
+				return nil, fmt.Errorf("twiddle: ClientHello body %d over %d", body, maxClientHelloBody)
+			}
+		}
+		if len(msg) < 4 {
+			continue
+		}
+		total := 4 + (int(msg[1])<<16 | int(msg[2])<<8 | int(msg[3]))
+		if len(msg) < total {
+			continue
+		}
+		if len(msg) > total {
+			return nil, errors.New("twiddle: more than a ClientHello in its records")
+		}
+		rec := make([]byte, 0, recordHeaderLen+len(msg))
+		rec = append(rec, contentHandshake, vers[0], vers[1], byte(len(msg)>>8), byte(len(msg)))
+		return append(rec, msg...), nil
+	}
 }
 
 // readRecord reads one complete TLS record, header included.
