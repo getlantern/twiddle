@@ -292,6 +292,12 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 }
 
 // Server accepts a twiddle connection, or returns ErrNotOurs.
+//
+// It reads the ClientHello first, however many TLS records it spans, and
+// sets no deadline of its own: a caller bounds the opening by setting one on
+// raw, as a TLS server bounds its handshake, or a peer that sends part of a
+// hello and stalls holds the connection. A deadline that expires mid-hello
+// is ErrNotOurs, so the caller hands what was read to the cover site.
 func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 	if err := cfg.Cover.Valid(); err != nil {
 		return nil, err

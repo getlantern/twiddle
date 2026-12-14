@@ -184,3 +184,30 @@ func TestReadClientHelloBounds(t *testing.T) {
 		}
 	}
 }
+
+// A peer that sends part of a split ClientHello and stalls is ErrNotOurs once
+// the caller's deadline on the socket passes, so the caller hands it to the
+// cover site.
+func TestServerStalledHelloHonoursDeadline(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	go b.Write(helloRecords(100, 30, 0x0301)[:35]) // a whole record, then nothing
+	a.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	done := make(chan error, 1)
+	go func() {
+		_, err := Server(a, ServerConfig{
+			TicketKey: ticketKey(t), Cover: mustCover(t, "www.microsoft.com"),
+			MaxAge: time.Hour, Replay: NewReplayCache(16, time.Hour),
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != ErrNotOurs {
+			t.Errorf("a stalled hello: %v, want ErrNotOurs", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Server read past the deadline")
+	}
+}
