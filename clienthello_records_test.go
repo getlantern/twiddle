@@ -176,7 +176,7 @@ func TestReadClientHelloBounds(t *testing.T) {
 		"a body past 16 KiB, seen at its header": helloRecords(16<<10+1, 16384, 0x0301)[:20],
 		"a non-3.x version":                      helloRecords(100, 30, 0x0505)[:40],
 		"application data mid-hello":             append(helloRecords(100, 30, 0x0301)[:35], 23, 3, 3, 0, 2, 0, 0),
-		"a 65th record":                          helloRecords(64, 1, 0x0301),
+		"a 65th record":                          helloRecords(61, 1, 0x0301),
 	} {
 		start := time.Now()
 		if _, err := readHello(t, in); err == nil || time.Since(start) > 250*time.Millisecond {
@@ -193,7 +193,9 @@ func TestServerStalledHelloHonoursDeadline(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 	go b.Write(helloRecords(100, 30, 0x0301)[:35]) // a whole record, then nothing
-	a.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	const deadline = 100 * time.Millisecond
+	a.SetReadDeadline(time.Now().Add(deadline))
+	start := time.Now()
 	done := make(chan error, 1)
 	go func() {
 		_, err := Server(a, ServerConfig{
@@ -204,8 +206,10 @@ func TestServerStalledHelloHonoursDeadline(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if err != ErrNotOurs {
-			t.Errorf("a stalled hello: %v, want ErrNotOurs", err)
+		// It waited for the rest of the hello until the deadline, rather than
+		// refusing the first record as a whole hello.
+		if err != ErrNotOurs || time.Since(start) < deadline*8/10 {
+			t.Errorf("a stalled hello: %v after %v, want ErrNotOurs at the deadline", err, time.Since(start))
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Server read past the deadline")

@@ -297,7 +297,9 @@ func Client(raw net.Conn, cfg ClientConfig) (*Conn, *Credential, error) {
 // sets no deadline of its own: a caller bounds the opening by setting one on
 // raw, as a TLS server bounds its handshake, or a peer that sends part of a
 // hello and stalls holds the connection. A deadline that expires mid-hello
-// is ErrNotOurs, so the caller hands what was read to the cover site.
+// is ErrNotOurs, so the caller hands what was read to the cover site, having
+// first cleared or replaced the expired deadline, or the relay's first read
+// from raw times out too.
 func Server(raw net.Conn, cfg ServerConfig) (*Conn, error) {
 	if err := cfg.Cover.Valid(); err != nil {
 		return nil, err
